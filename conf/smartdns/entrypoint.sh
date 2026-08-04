@@ -44,13 +44,12 @@ server-tcp 2400:3200::1 -bootstrap-dns
 server-tcp 2400:3200:baba::1 -bootstrap-dns
 
 server-tls dot.360.cn -fallback
-server-quic dns.alidns.com -fallback
 server-https https://doh.360.cn/dns-query -fallback
 
 server-tls dns.alidns.com -group ddns
 server-tls dot.pub
-server-https https://dns.alidns.com/dns-query
-server-https https://doh.pub/dns-query
+server-https https://dns.alidns.com/dns-query -group ddns
+server-quic dns.alidns.com
 EOF
     else
         UPSTREAM_FINAL="$INTERNAL_DIR/upstream-internal.conf"
