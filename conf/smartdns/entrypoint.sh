@@ -23,9 +23,9 @@
 #   优先发送 TCP SYN 测试 443/80，可降低测速资源占用并加快并发检测；最后回退 Ping。
 #   官方源码在无 RAW socket 权限时会把 tcp-syn 自动回退为普通 tcp。
 #   可设置为 ping、tcp:443、tcp-syn:443、none 等官方支持的模式。
-#   若提供外部 /conf/smartdns/smartdns.conf，该文件中的 speed-check-mode 优先。
+#   若提供外部 /conf/smartdns/smartdns.conf，同名键会覆盖保底模板中的 speed-check-mode。
 # 外部配置目录：
-#   /conf/smartdns/smartdns.conf：可选的主配置，存在时优先使用。
+#   /conf/smartdns/smartdns.conf：可选的主配置；同名键覆盖保底模板，模板没有的键追加到末尾。
 #   /conf/smartdns/upstream.conf：可选的上游配置，存在时优先使用。
 #   /conf/smartdns/ddns-rules.conf：可选的 DDNS 分流规则。
 #   /conf/smartdns/conf.d/*.conf：可选的附加配置，启动和配置变化时都会自动加载。
@@ -40,7 +40,7 @@ EXTERNAL_DIR="/conf/smartdns"
 EXTRA_CONFS_DIR="$EXTERNAL_DIR/conf.d"
 # FINAL_CONF：SmartDNS 实际加载的主配置，脚本每次会原子替换该文件。
 FINAL_CONF="$INTERNAL_DIR/smartdns.conf"
-# INTERNAL_TEMPLATE：未提供外部主配置时生成的保底配置模板。
+# INTERNAL_TEMPLATE：始终生成的保底配置模板；外部主配置中的同名键会覆盖模板中的值。
 INTERNAL_TEMPLATE="$INTERNAL_DIR/smartdns-internal.conf"
 
 # 检查间隔、防抖次数和 IPv6 策略均可通过 Compose 环境变量覆盖。
@@ -278,6 +278,89 @@ refresh_external_modules() {
     refresh_upstream_config
 }
 
+# merge_external_template：
+# 以保底模板为基础，读取外部 smartdns.conf 中的第一个键作为配置键。
+# 模板中存在同名键时，用外部该键的所有配置行替换模板中的对应行；
+# 模板中不存在的键则按外部出现顺序追加到模板末尾。
+# 注释和空行保留在合并结果中，外部注释统一追加到外部键值区前。
+merge_external_template() {
+    external_conf="$1"
+    template_conf="$2"
+    merged_conf="$3"
+
+    awk '
+        function trim(value) {
+            sub(/^[[:space:]]+/, "", value)
+            sub(/[[:space:]]+$/, "", value)
+            return value
+        }
+
+        function config_key(line, cleaned, parts) {
+            cleaned = trim(line)
+            if (cleaned == "" || substr(cleaned, 1, 1) == "#") {
+                return ""
+            }
+            split(cleaned, parts, /[[:space:]]+/)
+            return parts[1]
+        }
+
+        FILENAME == ARGV[1] {
+            line = $0
+            key = config_key(line)
+            if (key == "") {
+                if (trim(line) != "") {
+                    external_comment_count++
+                    external_comments[external_comment_count] = line
+                }
+                next
+            }
+            if (!(key in external_seen)) {
+                external_seen[key] = 1
+                external_key_count++
+                external_keys[external_key_count] = key
+            }
+            external_line_count[key]++
+            external_lines[key, external_line_count[key]] = line
+            next
+        }
+
+        FILENAME == ARGV[2] {
+            line = $0
+            key = config_key(line)
+
+            if (key == "" || !(key in external_seen)) {
+                print line
+                next
+            }
+
+            template_seen[key] = 1
+            if (!(key in template_replaced)) {
+                template_replaced[key] = 1
+                for (i = 1; i <= external_line_count[key]; i++) {
+                    print external_lines[key, i]
+                }
+            }
+            next
+        }
+
+        END {
+            print "# --- 来自外部 smartdns.conf 的注释和新增键值开始 ---"
+            for (i = 1; i <= external_comment_count; i++) {
+                print external_comments[i]
+            }
+            for (i = 1; i <= external_key_count; i++) {
+                key = external_keys[i]
+                if (!(key in template_seen)) {
+                    for (j = 1; j <= external_line_count[key]; j++) {
+                        print external_lines[key, j]
+                    }
+                }
+            }
+            print "# --- 来自外部 smartdns.conf 的注释和新增键值结束 ---"
+        }
+    ' "$external_conf" "$template_conf" > "$merged_conf"
+}
+
 # SPEED_MODE：保底模板使用的测速模式。
 # 开启 NET_RAW 后默认使用 TCP-SYN 443、TCP-SYN 80，再回退 Ping；
 # 未授予 RAW socket 权限时，官方源码会自动回退为普通 TCP。
@@ -290,21 +373,17 @@ refresh_external_modules() {
 # 3. 先复制到临时文件并移除旧动态指令，再原子替换最终配置，避免读取到半成品。
 generate_config() {
     # local_status 是本次生成使用的 IPv6 策略状态，不是原始网络结果。
-    # BASE_CONF 保存外部或保底主配置的原始副本。
+    # BASE_CONF 保存合并后的主配置副本。
     # NEXT_CONF 是包含动态模块和 force-AAAA-SOA 指令的完整临时配置。
     local_status="$1"
     # 每次生成前刷新外部模块，不能只依赖启动时保存的路径。
     refresh_external_modules
     BASE_CONF="$INTERNAL_DIR/.smartdns-base.conf.$$"
+    MERGED_CONF="$INTERNAL_DIR/.smartdns-merged.conf.$$"
     NEXT_CONF="$INTERNAL_DIR/.smartdns.conf.$$"
 
-    if [ -f "$EXTERNAL_DIR/smartdns.conf" ]; then
-        echo "正在根据自定义主配置刷新 $FINAL_CONF：$EXTERNAL_DIR/smartdns.conf"
-        # 自定义主配置作为基础副本保留；脚本只移除旧动态指令并追加模块。
-        cp "$EXTERNAL_DIR/smartdns.conf" "$BASE_CONF"
-    else
-        echo "正在生成内部保底模板并刷新 $FINAL_CONF..."
-        # 始终生成/更新一个内部保底模板供参考；它不直接代替 FINAL_CONF。
+    echo "正在生成内部保底模板：$INTERNAL_TEMPLATE"
+    # 始终生成内部保底模板；它用于提供外部主配置未覆盖的默认键值。
     cat > "$INTERNAL_TEMPLATE" <<EOF
 # UDP
 bind 127.0.0.1:53
@@ -354,6 +433,14 @@ cache-checkpoint-time 3600
 # 测速选项顺序
 speed-check-mode $SPEED_MODE
 EOF
+
+    if [ -f "$EXTERNAL_DIR/smartdns.conf" ]; then
+        echo "正在将外部主配置覆盖并合并到内部保底模板：$EXTERNAL_DIR/smartdns.conf"
+        merge_external_template "$EXTERNAL_DIR/smartdns.conf" "$INTERNAL_TEMPLATE" "$MERGED_CONF"
+        cp "$MERGED_CONF" "$BASE_CONF"
+        rm -f "$MERGED_CONF"
+    else
+        echo "未找到外部 smartdns.conf，正在使用内部保底模板生成最终配置。"
         cp "$INTERNAL_TEMPLATE" "$BASE_CONF"
     fi
 
