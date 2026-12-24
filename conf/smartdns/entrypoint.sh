@@ -62,7 +62,7 @@ case "$SERVER_REGION" in
         SERVER_REGION="GLOBAL"
         ;;
     *)
-        echo "Invalid SERVER_REGION=$SERVER_REGION, using GLOBAL."
+        echo "无效的 SERVER_REGION=$SERVER_REGION，已回退为 GLOBAL。"
         SERVER_REGION="GLOBAL"
         ;;
 esac
@@ -71,7 +71,7 @@ esac
 # IPV6_CHECK_INTERVAL 非数字或小于 1 时自动修正为安全的默认值。
 case "$IPV6_CHECK_INTERVAL" in
     ''|*[!0-9]*)
-        echo "Invalid IPV6_CHECK_INTERVAL=$IPV6_CHECK_INTERVAL, using 10 seconds."
+        echo "无效的 IPV6_CHECK_INTERVAL=$IPV6_CHECK_INTERVAL，已回退为 10 秒。"
         IPV6_CHECK_INTERVAL=10
         ;;
 esac
@@ -84,7 +84,7 @@ fi
 # 容许最小值为 1；非法值或小于 1 的值统一回退为默认值 3。
 case "$IPV6_STABLE_CHECKS" in
     ''|*[!0-9]*)
-        echo "Invalid IPV6_STABLE_CHECKS=$IPV6_STABLE_CHECKS, using 3."
+        echo "无效的 IPV6_STABLE_CHECKS=$IPV6_STABLE_CHECKS，已回退为 3 次。"
         IPV6_STABLE_CHECKS=3
         ;;
 esac
@@ -98,7 +98,7 @@ case "$IPV6_MODE" in
     auto|enabled|disabled|yes|no|on|off)
         ;;
     *)
-        echo "Invalid IPV6_MODE=$IPV6_MODE, using auto."
+        echo "无效的 IPV6_MODE=$IPV6_MODE，已回退为 auto。"
         IPV6_MODE="auto"
         ;;
 esac
@@ -157,19 +157,19 @@ config_signature() {
         if [ -f "$EXTERNAL_DIR/smartdns.conf" ]; then
             cksum "$EXTERNAL_DIR/smartdns.conf"
         else
-            echo absent
+            echo 缺失
         fi
         printf 'upstream.conf='
         if [ -f "$EXTERNAL_DIR/upstream.conf" ]; then
             cksum "$EXTERNAL_DIR/upstream.conf"
         else
-            echo absent
+            echo 缺失
         fi
         printf 'ddns-rules.conf='
         if [ -f "$EXTERNAL_DIR/ddns-rules.conf" ]; then
             cksum "$EXTERNAL_DIR/ddns-rules.conf"
         else
-            echo absent
+            echo 缺失
         fi
 
         if [ -d "$EXTRA_CONFS_DIR" ]; then
@@ -177,7 +177,7 @@ config_signature() {
                 cksum "$f"
             done
         else
-            echo "conf.d=absent"
+            echo "conf.d=缺失"
         fi
         # 上述管道中的 cksum 输出同时包含路径和内容校验值，
         # 因此 conf.d 中的新增、删除、重命名和内容修改都会改变最终签名。
@@ -189,35 +189,38 @@ mkdir -p "$INTERNAL_DIR"
 
 # --- 1. 处理 DDNS/分流规则 (ddns-rules.conf) ---
 # DDNS_CONF：最终拼接到主配置中的分流规则文件。
-# 外部文件存在时直接使用；不存在时生成内部保底规则并绑定到 ddns 上游组。
-if [ -f "$EXTERNAL_DIR/ddns-rules.conf" ]; then
-    echo "Using custom DDNS rules from $EXTERNAL_DIR/ddns-rules.conf"
-    DDNS_CONF="$EXTERNAL_DIR/ddns-rules.conf"
-else
-    echo "Generating default DDNS rules..."
-    DDNS_CONF="$INTERNAL_DIR/ddns-rules-default.conf"
-    cat > "$DDNS_CONF" <<EOF
+# 每次生成配置时重新选择，确保启动后新增、删除或替换外部文件都能生效。
+refresh_ddns_config() {
+    if [ -f "$EXTERNAL_DIR/ddns-rules.conf" ]; then
+        echo "正在使用自定义 DDNS 分流规则：$EXTERNAL_DIR/ddns-rules.conf"
+        DDNS_CONF="$EXTERNAL_DIR/ddns-rules.conf"
+    else
+        echo "正在生成默认 DDNS 分流规则..."
+        DDNS_CONF="$INTERNAL_DIR/ddns-rules-default.conf"
+        cat > "$DDNS_CONF" <<EOF
 # DDNS 域名：关闭测速，降低 TTL，绑定到 ddns 组
 domain-rules /20300808.xyz/ -no-cache -no-serve-expired -speed-check-mode none -rr-ttl 60 -nameserver ddns
 domain-rules /20250618.xyz/ -no-cache -no-serve-expired -speed-check-mode none -rr-ttl 60 -nameserver ddns
 domain-rules /rens.cc/ -no-cache -no-serve-expired -speed-check-mode none -rr-ttl 60 -nameserver ddns
 domain-rules /jobuse.cn/ -no-cache -no-serve-expired -speed-check-mode none -rr-ttl 60 -nameserver ddns
 EOF
-fi
+    fi
+}
 
 # --- 2. 处理上游配置 ---
 # 优先寻找通用的外部上游配置 upstream.conf
 # UPSTREAM_FINAL：最终拼接到主配置中的上游配置文件。
 # 外部 upstream.conf 优先级最高；否则根据 SERVER_REGION 生成保底配置。
-if [ -f "$EXTERNAL_DIR/upstream.conf" ]; then
-    echo "Using custom upstream config: $EXTERNAL_DIR/upstream.conf"
-    UPSTREAM_FINAL="$EXTERNAL_DIR/upstream.conf"
-else
-    # 外部 upstream.conf 不存在时进入保底生成逻辑。
-    # CN 使用国内公共 DNS，其他地区使用国际公共 DNS。
-    if [ "$SERVER_REGION" = "CN" ]; then
-        UPSTREAM_FINAL="$INTERNAL_DIR/upstream-internal.conf"
-        cat > "$UPSTREAM_FINAL" <<EOF
+refresh_upstream_config() {
+    if [ -f "$EXTERNAL_DIR/upstream.conf" ]; then
+        echo "正在使用自定义上游配置：$EXTERNAL_DIR/upstream.conf"
+        UPSTREAM_FINAL="$EXTERNAL_DIR/upstream.conf"
+    else
+        # 外部 upstream.conf 不存在时进入保底生成逻辑。
+        # CN 使用国内公共 DNS，其他地区使用国际公共 DNS。
+        if [ "$SERVER_REGION" = "CN" ]; then
+            UPSTREAM_FINAL="$INTERNAL_DIR/upstream-internal.conf"
+            cat > "$UPSTREAM_FINAL" <<EOF
 # bootstrap：只用于解析域名上游，不参与普通查询
 server-tcp 223.5.5.5 -bootstrap-dns
 server-tcp 223.6.6.6 -bootstrap-dns
@@ -238,9 +241,9 @@ server-quic dns.alidns.com -fallback
 server-tls dns.alidns.com -group ddns
 server-https https://dns.alidns.com/dns-query -group ddns
 EOF
-    else
-        UPSTREAM_FINAL="$INTERNAL_DIR/upstream-internal.conf"
-        cat > "$UPSTREAM_FINAL" <<EOF
+        else
+            UPSTREAM_FINAL="$INTERNAL_DIR/upstream-internal.conf"
+            cat > "$UPSTREAM_FINAL" <<EOF
 # bootstrap：用于解析域名上游，不参与普通查询
 server-tcp 1.1.1.1 -bootstrap-dns
 server-tcp 8.8.8.8 -bootstrap-dns
@@ -263,9 +266,17 @@ server-https https://dns.quad9.net/dns-query -fallback
 server-tls dns.cloudflare.com -group ddns
 server-https https://cloudflare-dns.com/dns-query -group ddns
 EOF
+        fi
+        echo "未找到自定义 upstream.conf，已生成 $SERVER_REGION 地区的内部默认上游配置。"
     fi
-    echo "No custom upstream found. Generated internal $SERVER_REGION defaults."
-fi
+}
+
+# 每次重新生成最终配置时同时刷新 DDNS 规则和上游配置，
+# 这样运行时新增、修改或删除外部文件后都能立即纳入下一次重载。
+refresh_external_modules() {
+    refresh_ddns_config
+    refresh_upstream_config
+}
 
 # SPEED_MODE：保底模板使用的测速模式。
 # 开启 NET_RAW 后默认使用 TCP-SYN 443、TCP-SYN 80，再回退 Ping；
@@ -282,15 +293,17 @@ generate_config() {
     # BASE_CONF 保存外部或保底主配置的原始副本。
     # NEXT_CONF 是包含动态模块和 force-AAAA-SOA 指令的完整临时配置。
     local_status="$1"
+    # 每次生成前刷新外部模块，不能只依赖启动时保存的路径。
+    refresh_external_modules
     BASE_CONF="$INTERNAL_DIR/.smartdns-base.conf.$$"
     NEXT_CONF="$INTERNAL_DIR/.smartdns.conf.$$"
 
     if [ -f "$EXTERNAL_DIR/smartdns.conf" ]; then
-        echo "Refreshing $FINAL_CONF from custom $EXTERNAL_DIR/smartdns.conf"
+        echo "正在根据自定义主配置刷新 $FINAL_CONF：$EXTERNAL_DIR/smartdns.conf"
         # 自定义主配置作为基础副本保留；脚本只移除旧动态指令并追加模块。
         cp "$EXTERNAL_DIR/smartdns.conf" "$BASE_CONF"
     else
-        echo "Generating internal template and refreshing $FINAL_CONF..."
+        echo "正在生成内部保底模板并刷新 $FINAL_CONF..."
         # 始终生成/更新一个内部保底模板供参考；它不直接代替 FINAL_CONF。
     cat > "$INTERNAL_TEMPLATE" <<EOF
 # UDP
@@ -301,10 +314,10 @@ bind-tcp 127.0.0.1:53
 # 日志级别 fatal,error,warn,notice,info,debug 默认error
 log-level warn
 
-# 3.2万条缓存
-cache-size 32768
+# 6万多条缓存，约32MB内存
+cache-size 65536
 # 允许返回给客户的最大IP数量
-max-reply-ip-num 16
+max-reply-ip-num 8
 
 # 开启域名预取
 prefetch-domain yes
@@ -316,9 +329,13 @@ serve-expired yes
 serve-expired-ttl 600
 # 此时间表示当缓存中域名TTL超时时，返回给客户端的TTL时间，让客户端在下列TTL时间后再次查询。
 serve-expired-reply-ttl 3
-# 过期缓存在 300 秒 未访问时，才停止预取
-# 或者理解为：只要这个记录在 300 秒 内被访问过，SmartDNS 就会尝试去更新它
+# TTL 到期后等待 300 秒触发自动预取刷新；
+# 具体刷新时机还会考虑缓存记录的原始 TTL 和刷新状态
 serve-expired-prefetch-time 300
+
+# 双栈地址优选：IPv4/IPv6 延迟差超过 30ms 时优选较快的一方
+dualstack-ip-selection yes
+dualstack-ip-selection-threshold 30
 
 # 允许的最小 TTL 值
 # rr-ttl-min 60
@@ -334,7 +351,7 @@ cache-file /var/cache/smartdns.cache
 # 运行期间每隔一小时保存一次（防止意外断电丢失）
 cache-checkpoint-time 3600
 
-# 测速选项顺序 (基于地域变量)
+# 测速选项顺序
 speed-check-mode $SPEED_MODE
 EOF
         cp "$INTERNAL_TEMPLATE" "$BASE_CONF"
@@ -352,22 +369,22 @@ EOF
     # conf.d 中按文件名排序后追加，结果可预测；只加载一级目录中的 *.conf。
     {
         echo ""
-        echo "# --- Start of Automatically Appended Modules ---"
+        echo "# --- 自动追加模块开始 ---"
         echo "conf-file $UPSTREAM_FINAL"
         echo "conf-file $DDNS_CONF"
 
         # 只有当宿主机挂载的 conf.d 目录存在时才进行扫描
         if [ -d "$EXTRA_CONFS_DIR" ]; then
-            echo "Scanning extra configurations in $EXTRA_CONFS_DIR..." >&2
+            echo "正在扫描附加配置目录：$EXTRA_CONFS_DIR..." >&2
             # -maxdepth 1: 不递归子目录; -type f: 只匹配文件; -name "*.conf": 匹配后缀
             find "$EXTRA_CONFS_DIR" -maxdepth 1 -type f -name "*.conf" | sort | while read -r f; do
                 echo "conf-file $f"
             done
         else
-            echo "Notice: Extra config directory $EXTRA_CONFS_DIR not found, skipping." >&2
+            echo "提示：未找到附加配置目录 $EXTRA_CONFS_DIR，已跳过。" >&2
         fi
 
-        echo "# --- End of Automatically Appended Modules ---"
+        echo "# --- 自动追加模块结束 ---"
         if [ "$local_status" = "yes" ]; then
             echo "force-AAAA-SOA no"
         else
@@ -387,17 +404,17 @@ EOF
 if [ "$IPV6_MODE" = "auto" ]; then
     if ipv6_available; then
         IPV6_STATE="yes"
-        echo "Status: IPv6 available (default route and global address), mode=auto."
+        echo "状态：IPv6 可用（存在默认路由和全局地址），模式=auto。"
     else
         IPV6_STATE="no"
-        echo "Status: IPv6 unavailable (no default route or global address), mode=auto."
+        echo "状态：IPv6 不可用（缺少默认路由或全局地址），模式=auto。"
     fi
 elif ipv6_policy_available; then
     IPV6_STATE="yes"
-    echo "Status: IPv6 enabled by IPV6_MODE=$IPV6_MODE."
+    echo "状态：已通过 IPV6_MODE=$IPV6_MODE 启用 IPv6。"
 else
     IPV6_STATE="no"
-    echo "Status: IPv6 disabled by IPV6_MODE=$IPV6_MODE."
+    echo "状态：已通过 IPV6_MODE=$IPV6_MODE 禁用 IPv6。"
 fi
 
 generate_config "$IPV6_STATE"
@@ -409,7 +426,7 @@ CONFIG_SIGNATURE="$(config_signature)"
 # 打印函数只负责展示生成后的内容，不参与配置生成或进程启动。
 print_final_config() {
     echo "========================================"
-    echo "   FINAL SMARTDNS CONFIGURATION        "
+    echo "           最终 SmartDNS 配置           "
     echo "========================================"
     cat "$FINAL_CONF"
     echo "========================================"
@@ -420,7 +437,7 @@ print_final_config
 # --- 5. 启动并持续监控 IPv6 状态 ---
 # -R：SmartDNS 子进程崩溃或收到重载信号时，由官方监控进程重新拉起。
 # 入口脚本保留在容器中运行，以便持续监测网络和外部配置变化。
-echo "SmartDNS starting with $SERVER_REGION mode..."
+echo "SmartDNS 正在启动，地区模式=$SERVER_REGION..."
 /usr/sbin/smartdns -R -f -x -c "$FINAL_CONF" &
 SMARTDNS_PID=$!
 
@@ -459,7 +476,7 @@ while kill -0 "$SMARTDNS_PID" 2>/dev/null; do
             [ "$IPV6_CANDIDATE" != "$IPV6_STATE" ]; then
             # 候选状态达到稳定次数后才更新生效状态并触发重载。
             IPV6_STATE="$IPV6_CANDIDATE"
-            echo "IPv6 state stable for $IPV6_STABLE_CHECKS checks: $IPV6_STATE."
+            echo "IPv6 状态已连续稳定确认 $IPV6_STABLE_CHECKS 次：$IPV6_STATE。"
             NEED_RELOAD="yes"
             IPV6_STABLE_COUNT=1
         fi
@@ -468,7 +485,7 @@ while kill -0 "$SMARTDNS_PID" 2>/dev/null; do
     # 每个周期重新计算外部配置签名；签名变化表示文件、新增、删除或内容发生变化。
     CURRENT_CONFIG_SIGNATURE="$(config_signature)"
     if [ "$CURRENT_CONFIG_SIGNATURE" != "$CONFIG_SIGNATURE" ]; then
-        echo "External SmartDNS configuration changed: reloading configuration..."
+        echo "检测到外部 SmartDNS 配置变化，正在重新生成并重载配置..."
         CONFIG_SIGNATURE="$CURRENT_CONFIG_SIGNATURE"
         NEED_RELOAD="yes"
     fi
@@ -479,9 +496,9 @@ while kill -0 "$SMARTDNS_PID" 2>/dev/null; do
         print_final_config
 
         if kill -HUP "$SMARTDNS_PID" 2>/dev/null; then
-            echo "Sent SIGHUP to SmartDNS (PID $SMARTDNS_PID)."
+            echo "已向 SmartDNS（PID $SMARTDNS_PID）发送 SIGHUP 重载信号。"
         else
-            echo "Unable to send SIGHUP: SmartDNS is not running." >&2
+            echo "无法发送 SIGHUP：SmartDNS 当前未运行。" >&2
         fi
     fi
 
