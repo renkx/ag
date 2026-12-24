@@ -218,35 +218,50 @@ else
     if [ "$SERVER_REGION" = "CN" ]; then
         UPSTREAM_FINAL="$INTERNAL_DIR/upstream-internal.conf"
         cat > "$UPSTREAM_FINAL" <<EOF
+# bootstrap：只用于解析域名上游，不参与普通查询
 server-tcp 223.5.5.5 -bootstrap-dns
-server-tcp 101.226.4.6 -bootstrap-dns
+server-tcp 223.6.6.6 -bootstrap-dns
 server-tcp 2400:3200::1 -bootstrap-dns
 server-tcp 2400:3200:baba::1 -bootstrap-dns
 
+# 默认主上游
+server-tls dns.alidns.com
+server-https https://dns.alidns.com/dns-query
+server-tls dot.pub
+
+# fallback：仅用于普通查询失败后的重试
 server-tls dot.360.cn -fallback
 server-https https://doh.360.cn/dns-query -fallback
+server-quic dns.alidns.com -fallback
 
+# DDNS专用组：归入 ddns 组，通常排除默认主上游
 server-tls dns.alidns.com -group ddns
-server-tls dot.pub
 server-https https://dns.alidns.com/dns-query -group ddns
-server-quic dns.alidns.com
 EOF
     else
         UPSTREAM_FINAL="$INTERNAL_DIR/upstream-internal.conf"
         cat > "$UPSTREAM_FINAL" <<EOF
+# bootstrap：用于解析域名上游，不参与普通查询
 server-tcp 1.1.1.1 -bootstrap-dns
 server-tcp 8.8.8.8 -bootstrap-dns
 server-tcp 2001:4860:4860::8888 -bootstrap-dns
 server-tcp 2001:4860:4860::8844 -bootstrap-dns
 
+# 默认主上游
+server-tls dns.cloudflare.com
+server-https https://cloudflare-dns.com/dns-query
+server-tls dns.google
+server-https https://dns.google/dns-query
+
+# fallback：仅用于普通查询失败后的重试
 server-tls one.one.one.one -fallback
 server-tls dns.quad9.net -fallback
 server-https https://1.1.1.1/dns-query -fallback
+server-https https://dns.quad9.net/dns-query -fallback
 
+# DDNS专用组：归入 ddns 组，通常排除默认主上游
 server-tls dns.cloudflare.com -group ddns
-server-tls dns.google
-server-https https://dns.cloudflare.com/dns-query -group ddns
-server-https https://dns.google/dns-query
+server-https https://cloudflare-dns.com/dns-query -group ddns
 EOF
     fi
     echo "No custom upstream found. Generated internal $SERVER_REGION defaults."
