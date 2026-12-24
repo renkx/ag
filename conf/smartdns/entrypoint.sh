@@ -1,18 +1,195 @@
 #!/bin/sh
 
-# 路径定义
+# 配置说明：
+# SERVER_REGION：
+#   部署时手动指定服务器网络归属，不进行在线或离线自动识别。
+#   CN：使用国内上游和规则，适合服务器出口位于中国大陆的网络。
+#   GLOBAL：使用全球上游和规则，适合非中国大陆服务器。
+#   未设置时默认 GLOBAL；无效值会回退 GLOBAL，避免误用国内上游。
+# IPV6_MODE：
+#   auto：根据默认路由和全局 IPv6 地址自动切换。
+#   enabled/yes/on：始终保留 IPv6 AAAA 查询，force-AAAA-SOA=no。
+#   disabled/no/off：始终屏蔽 IPv6 AAAA 查询，force-AAAA-SOA=yes。
+#   未设置时默认 auto；无效值也会回退到 auto。
+# IPV6_CHECK_INTERVAL：
+#   auto 模式下网络状态和外部配置文件的检测间隔，单位为秒。
+#   未设置时默认 10 秒；非法值回退为 10 秒，低于 1 秒会按 1 秒处理。
+# IPV6_STABLE_CHECKS：
+#   auto 模式下 IPv6 状态变化需要连续确认的检测次数。
+#   未设置时默认 3；连续状态一致后才重载，防止网络短暂抖动。
+# SPEED_MODE：
+#   SmartDNS 保底模板使用的 IP 延迟测速模式。
+#   开启 NET_RAW 后默认 tcp-syn:443,tcp-syn:80,ping，
+#   优先发送 TCP SYN 测试 443/80，可降低测速资源占用并加快并发检测；最后回退 Ping。
+#   官方源码在无 RAW socket 权限时会把 tcp-syn 自动回退为普通 tcp。
+#   可设置为 ping、tcp:443、tcp-syn:443、none 等官方支持的模式。
+#   若提供外部 /conf/smartdns/smartdns.conf，该文件中的 speed-check-mode 优先。
+# 外部配置目录：
+#   /conf/smartdns/smartdns.conf：可选的主配置，存在时优先使用。
+#   /conf/smartdns/upstream.conf：可选的上游配置，存在时优先使用。
+#   /conf/smartdns/ddns-rules.conf：可选的 DDNS 分流规则。
+#   /conf/smartdns/conf.d/*.conf：可选的附加配置，启动和配置变化时都会自动加载。
+# 对上述外部配置及目录下的 conf.d/*.conf 的内容变化，脚本会自动重生成配置并重载。
+
+# 路径变量：容器内部目录、宿主机挂载目录和最终配置位置。
+# INTERNAL_DIR：SmartDNS 运行时读取的内部配置目录。
+# EXTERNAL_DIR：docker-compose 挂载的外部配置目录。
+# EXTRA_CONFS_DIR：/conf/smartdns/conf.d 下的附加配置目录。
 INTERNAL_DIR="/etc/smartdns"
 EXTERNAL_DIR="/conf/smartdns"
 EXTRA_CONFS_DIR="$EXTERNAL_DIR/conf.d"
-# 官方默认配置文件路径
+# FINAL_CONF：SmartDNS 实际加载的主配置，脚本每次会原子替换该文件。
 FINAL_CONF="$INTERNAL_DIR/smartdns.conf"
-# 脚本保底生成的内部模板
+# INTERNAL_TEMPLATE：未提供外部主配置时生成的保底配置模板。
 INTERNAL_TEMPLATE="$INTERNAL_DIR/smartdns-internal.conf"
 
-# 创建内部目录
+# 检查间隔、防抖次数和 IPv6 策略均可通过 Compose 环境变量覆盖。
+# 未设置时分别使用 10 秒、连续 3 次和 auto。
+IPV6_CHECK_INTERVAL="${IPV6_CHECK_INTERVAL:-10}"
+IPV6_STABLE_CHECKS="${IPV6_STABLE_CHECKS:-3}"
+IPV6_MODE="${IPV6_MODE:-auto}"
+# SPEED_MODE 只用于无外部 smartdns.conf 时生成保底模板；外部模板中的指令优先。
+SPEED_MODE="${SPEED_MODE:-tcp-syn:443,tcp-syn:80,ping}"
+# SERVER_REGION 部署时由 Compose/运维手动指定，不做自动地理识别。
+SERVER_REGION="${SERVER_REGION:-GLOBAL}"
+
+# 规范地区参数：仅接受 CN 和 GLOBAL，大小写也统一规范。
+case "$SERVER_REGION" in
+    CN|cn)
+        SERVER_REGION="CN"
+        ;;
+    GLOBAL|global)
+        SERVER_REGION="GLOBAL"
+        ;;
+    *)
+        echo "Invalid SERVER_REGION=$SERVER_REGION, using GLOBAL."
+        SERVER_REGION="GLOBAL"
+        ;;
+esac
+
+# 对数值型参数先做格式校验，避免非法值传入算术表达式或 sleep。
+# IPV6_CHECK_INTERVAL 非数字或小于 1 时自动修正为安全的默认值。
+case "$IPV6_CHECK_INTERVAL" in
+    ''|*[!0-9]*)
+        echo "Invalid IPV6_CHECK_INTERVAL=$IPV6_CHECK_INTERVAL, using 10 seconds."
+        IPV6_CHECK_INTERVAL=10
+        ;;
+esac
+
+if [ "$IPV6_CHECK_INTERVAL" -lt 1 ]; then
+    IPV6_CHECK_INTERVAL=1
+fi
+
+# IPV6_STABLE_CHECKS 是 IPv6 状态防抖的连续确认次数。
+# 容许最小值为 1；非法值或小于 1 的值统一回退为默认值 3。
+case "$IPV6_STABLE_CHECKS" in
+    ''|*[!0-9]*)
+        echo "Invalid IPV6_STABLE_CHECKS=$IPV6_STABLE_CHECKS, using 3."
+        IPV6_STABLE_CHECKS=3
+        ;;
+esac
+
+if [ "$IPV6_STABLE_CHECKS" -lt 1 ]; then
+    IPV6_STABLE_CHECKS=1
+fi
+
+# IPV6_MODE 允许规范值和常见布尔别名；无效值回退到 auto 自动检测。
+case "$IPV6_MODE" in
+    auto|enabled|disabled|yes|no|on|off)
+        ;;
+    *)
+        echo "Invalid IPV6_MODE=$IPV6_MODE, using auto."
+        IPV6_MODE="auto"
+        ;;
+esac
+
+# --- IPv6 状态检测 ---
+# IPv6 只有同时具备默认路由和全局作用域地址才算可用。
+# 使用 host network 时，这两个状态都能实时反映宿主机网络变化。
+ipv6_available() {
+    if command -v ip >/dev/null 2>&1; then
+        # 优先使用 iproute2：同时要求存在默认路由和处于 up 状态的全局 IPv6 地址。
+        ip -6 route show default 2>/dev/null | grep -qE '(^|[[:space:]])default([[:space:]]|$)' || return 1
+        ip -6 addr show scope global up 2>/dev/null | grep -q 'inet6 ' || return 1
+        return 0
+    fi
+
+    # ip 命令不可用时的保底检测。
+    # /proc/net/if_inet6 中 $4 等于 00 表示地址作用域为全局；随后检查 IPv6 默认路由。
+    if [ -r /proc/net/if_inet6 ]; then
+        awk '$4 == "00" { found=1 } END { exit found ? 0 : 1 }' /proc/net/if_inet6 || return 1
+        if [ -r /proc/net/ipv6_route ]; then
+            awk '$1 == "00000000000000000000000000000000" && $2 == "00" && $4 != "00000100" { found=1 } END { exit found ? 0 : 1 }' /proc/net/ipv6_route && return 0
+        fi
+        return 1
+    fi
+
+    return 1
+}
+
+# 将 IPV6_MODE 统一转换为布尔状态。
+# auto：调用 ipv6_available() 实时判断；enabled：始终可用；disabled：始终不可用。
+ipv6_policy_available() {
+    case "$IPV6_MODE" in
+        enabled|yes|on)
+            return 0
+            ;;
+        disabled|no|off)
+            return 1
+            ;;
+        auto)
+            ipv6_available
+            ;;
+    esac
+}
+
+# config_signature：
+# 1. 收集地区模式和外部主配置、上游、DDNS、conf.d 的存在状态及校验和。
+# 2. 最后对整组内容再次 cksum，得到一个可比较的单一签名。
+# 配置内容变化时重生成 smartdns.conf，只发送 SIGHUP 重载，不重启容器。
+config_signature() {
+    {
+        # 地区模式和测速模式会影响保底配置，因此也纳入签名。
+        printf 'SERVER_REGION=%s\n' "$SERVER_REGION"
+        printf 'SPEED_MODE=%s\n' "$SPEED_MODE"
+        # 单个主配置文件有变化时输出其校验和；不存在时固定记为 absent。
+        printf 'smartdns.conf='
+        if [ -f "$EXTERNAL_DIR/smartdns.conf" ]; then
+            cksum "$EXTERNAL_DIR/smartdns.conf"
+        else
+            echo absent
+        fi
+        printf 'upstream.conf='
+        if [ -f "$EXTERNAL_DIR/upstream.conf" ]; then
+            cksum "$EXTERNAL_DIR/upstream.conf"
+        else
+            echo absent
+        fi
+        printf 'ddns-rules.conf='
+        if [ -f "$EXTERNAL_DIR/ddns-rules.conf" ]; then
+            cksum "$EXTERNAL_DIR/ddns-rules.conf"
+        else
+            echo absent
+        fi
+
+        if [ -d "$EXTRA_CONFS_DIR" ]; then
+            find "$EXTRA_CONFS_DIR" -maxdepth 1 -type f -name "*.conf" | sort | while read -r f; do
+                cksum "$f"
+            done
+        else
+            echo "conf.d=absent"
+        fi
+        # 上述管道中的 cksum 输出同时包含路径和内容校验值，
+        # 因此 conf.d 中的新增、删除、重命名和内容修改都会改变最终签名。
+    } | cksum
+}
+
+# 确保运行时配置目录存在；该目录位于容器内部，不会影响宿主机挂载文件。
 mkdir -p "$INTERNAL_DIR"
 
 # --- 1. 处理 DDNS/分流规则 (ddns-rules.conf) ---
+# DDNS_CONF：最终拼接到主配置中的分流规则文件。
+# 外部文件存在时直接使用；不存在时生成内部保底规则并绑定到 ddns 上游组。
 if [ -f "$EXTERNAL_DIR/ddns-rules.conf" ]; then
     echo "Using custom DDNS rules from $EXTERNAL_DIR/ddns-rules.conf"
     DDNS_CONF="$EXTERNAL_DIR/ddns-rules.conf"
@@ -30,11 +207,14 @@ fi
 
 # --- 2. 处理上游配置 ---
 # 优先寻找通用的外部上游配置 upstream.conf
+# UPSTREAM_FINAL：最终拼接到主配置中的上游配置文件。
+# 外部 upstream.conf 优先级最高；否则根据 SERVER_REGION 生成保底配置。
 if [ -f "$EXTERNAL_DIR/upstream.conf" ]; then
     echo "Using custom upstream config: $EXTERNAL_DIR/upstream.conf"
     UPSTREAM_FINAL="$EXTERNAL_DIR/upstream.conf"
 else
-    # 进入保底生成逻辑
+    # 外部 upstream.conf 不存在时进入保底生成逻辑。
+    # CN 使用国内公共 DNS，其他地区使用国际公共 DNS。
     if [ "$SERVER_REGION" = "CN" ]; then
         UPSTREAM_FINAL="$INTERNAL_DIR/upstream-internal.conf"
         cat > "$UPSTREAM_FINAL" <<EOF
@@ -72,26 +252,31 @@ EOF
     echo "No custom upstream found. Generated internal $SERVER_REGION defaults."
 fi
 
-# 根据地域决定默认测速模式 都改为tcp
-[ "$SERVER_REGION" = "CN" ] && SPEED_MODE="ping,tcp:80,tcp:443" || SPEED_MODE="ping,tcp:80,tcp:443"
-
-# 只要有 IPv6 默认网关，就认为该机器是双栈环境
-if command -v ip >/dev/null 2>&1 && ip -6 route show default | grep -q "default"; then
-    echo "Status: Dual-stack environment detected."
-    V6_BLOCK="no"
-else
-    echo "Status: IPv4-only environment (or no IPv6 route). Optimizing..."
-    V6_BLOCK="yes"
-fi
+# SPEED_MODE：保底模板使用的测速模式。
+# 开启 NET_RAW 后默认使用 TCP-SYN 443、TCP-SYN 80，再回退 Ping；
+# 未授予 RAW socket 权限时，官方源码会自动回退为普通 TCP。
+# 外部 smartdns.conf 中的 speed-check-mode 若存在，将保持原值并优先生效。
 
 # --- 3. 确定并刷新主配置 smartdns.conf ---
-if [ -f "$EXTERNAL_DIR/smartdns.conf" ]; then
-    echo "Refreshing $FINAL_CONF from custom $EXTERNAL_DIR/smartdns.conf"
-    cp "$EXTERNAL_DIR/smartdns.conf" "$FINAL_CONF"
-else
+# generate_config：
+# 1. local_status=yes 表示 IPv6 策略允许 AAAA，追加 force-AAAA-SOA no。
+# 2. local_status=no 表示屏蔽 AAAA，追加 force-AAAA-SOA yes。
+# 3. 先复制到临时文件并移除旧动态指令，再原子替换最终配置，避免读取到半成品。
+generate_config() {
+    # local_status 是本次生成使用的 IPv6 策略状态，不是原始网络结果。
+    # BASE_CONF 保存外部或保底主配置的原始副本。
+    # NEXT_CONF 是包含动态模块和 force-AAAA-SOA 指令的完整临时配置。
+    local_status="$1"
+    BASE_CONF="$INTERNAL_DIR/.smartdns-base.conf.$$"
+    NEXT_CONF="$INTERNAL_DIR/.smartdns.conf.$$"
 
-    echo "Generating internal template and refreshing $FINAL_CONF..."
-    # 始终生成/更新一个内部保底模板供参考
+    if [ -f "$EXTERNAL_DIR/smartdns.conf" ]; then
+        echo "Refreshing $FINAL_CONF from custom $EXTERNAL_DIR/smartdns.conf"
+        # 自定义主配置作为基础副本保留；脚本只移除旧动态指令并追加模块。
+        cp "$EXTERNAL_DIR/smartdns.conf" "$BASE_CONF"
+    else
+        echo "Generating internal template and refreshing $FINAL_CONF..."
+        # 始终生成/更新一个内部保底模板供参考；它不直接代替 FINAL_CONF。
     cat > "$INTERNAL_TEMPLATE" <<EOF
 # UDP
 bind 127.0.0.1:53
@@ -136,41 +321,159 @@ cache-checkpoint-time 3600
 
 # 测速选项顺序 (基于地域变量)
 speed-check-mode $SPEED_MODE
-
-# ipv6动态屏蔽逻辑
-force-AAAA-SOA $V6_BLOCK
 EOF
-    cp "$INTERNAL_TEMPLATE" "$FINAL_CONF"
-fi
-
-# --- 4. 有序汇编配置 ---
-{
-    echo ""
-    echo "# --- Start of Automatically Appended Modules ---"
-    echo "conf-file $UPSTREAM_FINAL"
-    echo "conf-file $DDNS_CONF"
-
-    # 只有当宿主机挂载的 conf.d 目录存在时才进行扫描
-    if [ -d "$EXTRA_CONFS_DIR" ]; then
-        echo "Scanning extra configurations in $EXTRA_CONFS_DIR..." >&2
-        # -maxdepth 1: 不递归子目录; -type f: 只匹配文件; -name "*.conf": 匹配后缀
-        find "$EXTRA_CONFS_DIR" -maxdepth 1 -type f -name "*.conf" | sort | while read -r f; do
-            echo "conf-file $f"
-        done
-    else
-        echo "Notice: Extra config directory $EXTRA_CONFS_DIR not found, skipping." >&2
+        cp "$INTERNAL_TEMPLATE" "$BASE_CONF"
     fi
 
-    echo "# --- End of Automatically Appended Modules ---"
-} >> "$FINAL_CONF"
+    # 移除主配置中的旧 force-AAAA-SOA，保证动态状态是唯一的最终值。
+    # 使用临时文件分离原始配置和生成后的最终配置，避免重复追加或配置残留。
+    awk '
+        /^[[:space:]]*force-AAAA-SOA([[:space:]]|$)/ { next }
+        { print }
+    ' "$BASE_CONF" > "$NEXT_CONF"
+
+    # --- 4. 有序汇编配置 ---
+    # 汇编顺序固定为：主配置 -> 上游配置 -> DDNS规则 -> conf.d附加配置 -> 动态IPv6策略。
+    # conf.d 中按文件名排序后追加，结果可预测；只加载一级目录中的 *.conf。
+    {
+        echo ""
+        echo "# --- Start of Automatically Appended Modules ---"
+        echo "conf-file $UPSTREAM_FINAL"
+        echo "conf-file $DDNS_CONF"
+
+        # 只有当宿主机挂载的 conf.d 目录存在时才进行扫描
+        if [ -d "$EXTRA_CONFS_DIR" ]; then
+            echo "Scanning extra configurations in $EXTRA_CONFS_DIR..." >&2
+            # -maxdepth 1: 不递归子目录; -type f: 只匹配文件; -name "*.conf": 匹配后缀
+            find "$EXTRA_CONFS_DIR" -maxdepth 1 -type f -name "*.conf" | sort | while read -r f; do
+                echo "conf-file $f"
+            done
+        else
+            echo "Notice: Extra config directory $EXTRA_CONFS_DIR not found, skipping." >&2
+        fi
+
+        echo "# --- End of Automatically Appended Modules ---"
+        if [ "$local_status" = "yes" ]; then
+            echo "force-AAAA-SOA no"
+        else
+            echo "force-AAAA-SOA yes"
+        fi
+    } >> "$NEXT_CONF"
+
+    # mv 是同目录原子替换；生成失败时保留上一份配置。
+    mv -f "$NEXT_CONF" "$FINAL_CONF"
+    rm -f "$BASE_CONF"
+}
+
+# 初始状态：
+# IPV6_STATE 保存最终生效的状态；CANDIDATE 保存当前待确认的候选状态。
+# STABLE_COUNT 记录候选状态连续检测到的次数。
+# CONFIG_SIGNATURE 保存启动时外部配置的签名，后续用于检测变化。
+if [ "$IPV6_MODE" = "auto" ]; then
+    if ipv6_available; then
+        IPV6_STATE="yes"
+        echo "Status: IPv6 available (default route and global address), mode=auto."
+    else
+        IPV6_STATE="no"
+        echo "Status: IPv6 unavailable (no default route or global address), mode=auto."
+    fi
+elif ipv6_policy_available; then
+    IPV6_STATE="yes"
+    echo "Status: IPv6 enabled by IPV6_MODE=$IPV6_MODE."
+else
+    IPV6_STATE="no"
+    echo "Status: IPv6 disabled by IPV6_MODE=$IPV6_MODE."
+fi
+
+generate_config "$IPV6_STATE"
+IPV6_CANDIDATE="$IPV6_STATE"
+IPV6_STABLE_COUNT=1
+CONFIG_SIGNATURE="$(config_signature)"
 
 # --- 启动前打印最终配置 ---
-echo "========================================"
-echo "   FINAL SMARTDNS CONFIGURATION        "
-echo "========================================"
-cat "$FINAL_CONF"
-echo "========================================"
+# 打印函数只负责展示生成后的内容，不参与配置生成或进程启动。
+print_final_config() {
+    echo "========================================"
+    echo "   FINAL SMARTDNS CONFIGURATION        "
+    echo "========================================"
+    cat "$FINAL_CONF"
+    echo "========================================"
+}
 
-# --- 5. 启动 ---
+print_final_config
+
+# --- 5. 启动并持续监控 IPv6 状态 ---
+# -R：SmartDNS 子进程崩溃或收到重载信号时，由官方监控进程重新拉起。
+# 入口脚本保留在容器中运行，以便持续监测网络和外部配置变化。
 echo "SmartDNS starting with $SERVER_REGION mode..."
-exec /usr/sbin/smartdns -f -x -c "$FINAL_CONF"
+/usr/sbin/smartdns -R -f -x -c "$FINAL_CONF" &
+SMARTDNS_PID=$!
+
+# shellcheck disable=SC2329
+# 收到 TERM/INT 时先解除自身 trap，避免重复触发；再向 SmartDNS 发送 TERM。
+# 等待子进程退出后容器入口退出，以容器化方式保持进程生命周期。
+shutdown() {
+    trap - TERM INT
+    kill -TERM "$SMARTDNS_PID" 2>/dev/null || true
+    wait "$SMARTDNS_PID" 2>/dev/null
+    exit 143
+}
+trap shutdown TERM INT
+
+while kill -0 "$SMARTDNS_PID" 2>/dev/null; do
+    # NEED_RELOAD 用于合并 IPv6 状态变化和外部配置变化。
+    # 同一监测周期内同时变化时只生成一次配置并发送一次 SIGHUP。
+    NEED_RELOAD="no"
+
+    if [ "$IPV6_MODE" = "auto" ]; then
+        if ipv6_available; then
+            CURRENT_IPV6_STATE="yes"
+        else
+            CURRENT_IPV6_STATE="no"
+        fi
+
+        # 防抖计数：候选状态连续相同时递增；状态改变时重置为 1。
+        if [ "$CURRENT_IPV6_STATE" = "$IPV6_CANDIDATE" ]; then
+            IPV6_STABLE_COUNT=$((IPV6_STABLE_COUNT + 1))
+        else
+            IPV6_CANDIDATE="$CURRENT_IPV6_STATE"
+            IPV6_STABLE_COUNT=1
+        fi
+
+        if [ "$IPV6_STABLE_COUNT" -ge "$IPV6_STABLE_CHECKS" ] &&
+            [ "$IPV6_CANDIDATE" != "$IPV6_STATE" ]; then
+            # 候选状态达到稳定次数后才更新生效状态并触发重载。
+            IPV6_STATE="$IPV6_CANDIDATE"
+            echo "IPv6 state stable for $IPV6_STABLE_CHECKS checks: $IPV6_STATE."
+            NEED_RELOAD="yes"
+            IPV6_STABLE_COUNT=1
+        fi
+    fi
+
+    # 每个周期重新计算外部配置签名；签名变化表示文件、新增、删除或内容发生变化。
+    CURRENT_CONFIG_SIGNATURE="$(config_signature)"
+    if [ "$CURRENT_CONFIG_SIGNATURE" != "$CONFIG_SIGNATURE" ]; then
+        echo "External SmartDNS configuration changed: reloading configuration..."
+        CONFIG_SIGNATURE="$CURRENT_CONFIG_SIGNATURE"
+        NEED_RELOAD="yes"
+    fi
+
+    if [ "$NEED_RELOAD" = "yes" ]; then
+        # 先写出完整配置，再通过 HUP 重载；此顺序可避免进程读取到旧配置或半成品文件。
+        generate_config "$IPV6_STATE"
+        print_final_config
+
+        if kill -HUP "$SMARTDNS_PID" 2>/dev/null; then
+            echo "Sent SIGHUP to SmartDNS (PID $SMARTDNS_PID)."
+        else
+            echo "Unable to send SIGHUP: SmartDNS is not running." >&2
+        fi
+    fi
+
+    # 检测到 SmartDNS 退出时不能依赖此 sleep 保持循环，下一轮条件会自动退出。
+    sleep "$IPV6_CHECK_INTERVAL"
+done
+
+# wait 等待 SmartDNS/监控进程退出，并把其退出状态交还给容器运行时。
+wait "$SMARTDNS_PID"
+exit $?

@@ -48,8 +48,15 @@ services:
     container_name: sd
     hostname: sd
     init: true
+    # tcp-syn 测速需要原始套接字；NET_RAW 比 privileged 更精确地授予该能力。
+    cap_add:
+      - NET_RAW
     environment:
       - SERVER_REGION=${SD_SERVER_REGION:-GLOBAL}
+      - IPV6_MODE=${SD_IPV6_MODE:-auto}
+      - IPV6_CHECK_INTERVAL=${SD_IPV6_CHECK_INTERVAL:-10}
+      - IPV6_STABLE_CHECKS=${SD_IPV6_STABLE_CHECKS:-3}
+      - SPEED_MODE=${SD_SPEED_MODE:-tcp-syn:443,tcp-syn:80,ping}
     volumes:
       - /var/cache/smartdns:/var/cache:rw
       - ./conf/default:/conf:rw
