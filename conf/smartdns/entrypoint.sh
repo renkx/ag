@@ -282,7 +282,7 @@ refresh_external_modules() {
 # 以保底模板为基础，读取外部 smartdns.conf 中的第一个键作为配置键。
 # 模板中存在同名键时，用外部该键的所有配置行替换模板中的对应行；
 # 模板中不存在的键则按外部出现顺序追加到模板末尾。
-# 注释和空行保留在合并结果中，外部注释统一追加到外部键值区前。
+# 注释和空行不从外部复制到合并结果中。
 merge_external_template() {
     external_conf="$1"
     template_conf="$2"
@@ -308,10 +308,6 @@ merge_external_template() {
             line = $0
             key = config_key(line)
             if (key == "") {
-                if (trim(line) != "") {
-                    external_comment_count++
-                    external_comments[external_comment_count] = line
-                }
                 next
             }
             if (!(key in external_seen)) {
@@ -344,10 +340,6 @@ merge_external_template() {
         }
 
         END {
-            print "# --- 来自外部 smartdns.conf 的注释和新增键值开始 ---"
-            for (i = 1; i <= external_comment_count; i++) {
-                print external_comments[i]
-            }
             for (i = 1; i <= external_key_count; i++) {
                 key = external_keys[i]
                 if (!(key in template_seen)) {
@@ -356,7 +348,6 @@ merge_external_template() {
                     }
                 }
             }
-            print "# --- 来自外部 smartdns.conf 的注释和新增键值结束 ---"
         }
     ' "$external_conf" "$template_conf" > "$merged_conf"
 }
