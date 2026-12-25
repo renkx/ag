@@ -393,7 +393,7 @@ bind-tcp 127.0.0.1:53
 # 日志级别 fatal,error,warn,notice,info,debug 默认error
 log-level warn
 
-# 6万多条缓存，约32MB内存
+# 缓存条目数上限（0 为禁用，-1 为自动）
 cache-size 65536
 # 允许返回给客户的最大IP数量
 max-reply-ip-num 8
@@ -408,8 +408,7 @@ serve-expired yes
 serve-expired-ttl 600
 # 此时间表示当缓存中域名TTL超时时，返回给客户端的TTL时间，让客户端在下列TTL时间后再次查询。
 serve-expired-reply-ttl 3
-# TTL 到期后等待 300 秒触发自动预取刷新；
-# 具体刷新时机还会考虑缓存记录的原始 TTL 和刷新状态
+# 过期缓存预取刷新的等待时间（秒）；为 0 时由 serve-expired-ttl 推导
 serve-expired-prefetch-time 300
 
 # 双栈地址优选：IPv4/IPv6 延迟差超过 30ms 时优选较快的一方
@@ -418,9 +417,9 @@ dualstack-ip-selection-threshold 30
 
 # 允许的最小 TTL 值
 # rr-ttl-min 60
-# 返回的最大值不能超过这个秒数
+# 记录 TTL 的最大值（秒）
 # rr-ttl-max 3600
-# 这样即使 CDN 节点发生偏移，设备最多 10 分钟就会回过神来重查
+# 返回给客户端的 TTL 最大值（秒），客户端最迟 10 分钟后重新查询
 # rr-ttl-reply-max 600
 
 # 缓存持久化
@@ -430,7 +429,7 @@ cache-file /var/cache/smartdns.cache
 # 运行期间每隔一小时保存一次（防止意外断电丢失）
 cache-checkpoint-time 3600
 
-# 测速选项顺序
+# 测速模式列表：ping、tcp:端口、tcp-syn:端口，多个用逗号分隔
 speed-check-mode $SPEED_MODE
 EOF
 
