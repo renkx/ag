@@ -59,15 +59,16 @@ services:
       - SPEED_MODE=${SD_SPEED_MODE:-tcp-syn:443,tcp-syn:80,ping}
     volumes:
       - /var/cache/smartdns:/var/cache:rw
-      - ./conf/default:/conf:rw
-      - ./conf/smartdns/entrypoint.sh:/entrypoint.sh:rw
+      # 外部配置目录：宿主机 ./conf/default 挂载为容器内 /conf，SmartDNS 外部配置放在 ./conf/default/smartdns/ 下
+      - ./conf/default:/conf:ro
+      - ./conf/smartdns/entrypoint.sh:/entrypoint.sh:ro
     restart: always
-    logging:
-      driver: "json-file"
-      options:
-        max-size: "1m"
-        max-file: "3"
-    entrypoint: ["/bin/sh", "/entrypoint.sh"]
+    healthcheck:
+      # 回滚后存在失败标记即报告 unhealthy；修复外部配置并成功重载后标记自动清除。
+      test: ["CMD-SHELL", "test ! -f /etc/smartdns/.reload-failed"]
+      interval: 30s
+      timeout: 5s
+      retries: 1
     network_mode: "host"
 
   realm:

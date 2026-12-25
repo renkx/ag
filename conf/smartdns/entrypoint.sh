@@ -19,7 +19,7 @@
 #   未设置时默认 3；连续状态一致后才重载，防止网络短暂抖动。
 # SPEED_MODE：
 #   SmartDNS 保底模板使用的 IP 延迟测速模式。
-#   开启 NET_RAW 后默认 tcp-syn:443,tcp-syn:80,ping，
+#   开启 NET_RAW 后默认 tcp-syn:443,tcp-syn:80,ping（NET_RAW 同时允许 ICMP raw 套接字，ping 可用），
 #   优先发送 TCP SYN 测试 443/80，可降低测速资源占用并加快并发检测；最后回退 Ping。
 #   官方源码在无 RAW socket 权限时会把 tcp-syn 自动回退为普通 tcp。
 #   可设置为 ping、tcp:443、tcp-syn:443、none 等官方支持的模式。
@@ -30,6 +30,8 @@
 #   /conf/smartdns/ddns-rules.conf：可选的 DDNS 分流规则。
 #   /conf/smartdns/conf.d/*.conf：可选的附加配置，启动和配置变化时都会自动加载。
 # 对上述外部配置及目录下的 conf.d/*.conf 的内容变化，脚本会自动重生成配置并重载。
+# 新配置导致 SmartDNS 退出时自动回滚到上一份可用配置，输出 ERROR 日志，并创建 /etc/smartdns/.reload-failed，
+# compose 的 healthcheck 会将容器标记为 unhealthy（docker ps 可见）。
 
 # 路径变量：容器内部目录、宿主机挂载目录和最终配置位置。
 # INTERNAL_DIR：SmartDNS 运行时读取的内部配置目录。
@@ -42,6 +44,10 @@ EXTRA_CONFS_DIR="$EXTERNAL_DIR/conf.d"
 FINAL_CONF="$INTERNAL_DIR/smartdns.conf"
 # INTERNAL_TEMPLATE：始终生成的保底配置模板；外部主配置中的同名键会覆盖模板中的值。
 INTERNAL_TEMPLATE="$INTERNAL_DIR/smartdns-internal.conf"
+# LAST_GOOD_CONF：最近一次确认可正常运行的配置，重载失败时用于回滚。
+LAST_GOOD_CONF="$INTERNAL_DIR/smartdns-last-good.conf"
+# RELOAD_FAILED_FLAG：回滚时创建的标记文件，compose healthcheck 据此将容器标记为 unhealthy。
+RELOAD_FAILED_FLAG="$INTERNAL_DIR/.reload-failed"
 
 # 检查间隔、防抖次数和 IPv6 策略均可通过 Compose 环境变量覆盖。
 # 未设置时分别使用 10 秒、连续 3 次和 auto。
@@ -110,7 +116,8 @@ ipv6_available() {
     if command -v ip >/dev/null 2>&1; then
         # 优先使用 iproute2：同时要求存在默认路由和处于 up 状态的全局 IPv6 地址。
         ip -6 route show default 2>/dev/null | grep -qE '(^|[[:space:]])default([[:space:]]|$)' || return 1
-        ip -6 addr show scope global up 2>/dev/null | grep -q 'inet6 ' || return 1
+        # 排除 tentative/dadfailed 地址：DAD 未完成或失败的地址不可用于外部通信。
+        ip -6 addr show scope global up 2>/dev/null | grep 'inet6 ' | grep -qvE 'tentative|dadfailed' || return 1
         return 0
     fi
 
@@ -119,7 +126,7 @@ ipv6_available() {
     if [ -r /proc/net/if_inet6 ]; then
         awk '$4 == "00" { found=1 } END { exit found ? 0 : 1 }' /proc/net/if_inet6 || return 1
         if [ -r /proc/net/ipv6_route ]; then
-            awk '$1 == "00000000000000000000000000000000" && $2 == "00" && $4 != "00000100" { found=1 } END { exit found ? 0 : 1 }' /proc/net/ipv6_route && return 0
+            awk '$1 == "00000000000000000000000000000000" && $2 == "00" { found=1 } END { exit found ? 0 : 1 }' /proc/net/ipv6_route && return 0
         fi
         return 1
     fi
@@ -146,7 +153,9 @@ ipv6_policy_available() {
 # config_signature：
 # 1. 收集地区模式和外部主配置、上游、DDNS、conf.d 的存在状态及校验和。
 # 2. 最后对整组内容再次 cksum，得到一个可比较的单一签名。
-# 配置内容变化时重生成 smartdns.conf，只发送 SIGHUP 重载，不重启容器。
+# 配置内容变化时重生成 smartdns.conf 并发送 SIGHUP。
+# 注意：SIGHUP 由 -R 监控进程处理为 SmartDNS 子进程整体重启（容器不重启，缓存在退出时落盘）；
+# 因此该机制依赖 -R，若去掉 -R，SIGHUP 会直接终止 SmartDNS。
 config_signature() {
     {
         # 地区模式和测速模式会影响保底配置，因此也纳入签名。
@@ -475,6 +484,28 @@ EOF
     rm -f "$BASE_CONF"
 }
 
+# commit_config：新配置在一个监控周期后仍保持运行，视为已确认，保存为回滚基线并清除失败标记。
+commit_config() {
+    cp "$FINAL_CONF" "$LAST_GOOD_CONF.tmp" && mv -f "$LAST_GOOD_CONF.tmp" "$LAST_GOOD_CONF"
+    rm -f "$RELOAD_FAILED_FLAG"
+}
+
+# rollback_config：新配置导致 SmartDNS 退出时，恢复上一份已确认的配置并重新启动。
+# 成功回滚时创建失败标记并输出 ERROR 日志；没有可用基线时返回非 0，入口脚本随之退出。
+rollback_config() {
+    if [ ! -f "$LAST_GOOD_CONF" ]; then
+        echo "[ERROR] SmartDNS 加载配置失败，且没有可回滚的上一份配置。" >&2
+        return 1
+    fi
+    echo "[ERROR] SmartDNS 加载新配置失败，正在回滚到上一份可用配置：$LAST_GOOD_CONF" >&2
+    cp "$LAST_GOOD_CONF" "$FINAL_CONF.rollback" && mv -f "$FINAL_CONF.rollback" "$FINAL_CONF" || return 1
+    touch "$RELOAD_FAILED_FLAG"
+    /usr/sbin/smartdns -R -f -x -c "$FINAL_CONF" &
+    SMARTDNS_PID=$!
+    echo "[ERROR] 已使用上一份可用配置重新启动 SmartDNS（PID $SMARTDNS_PID），修复外部配置后保存即可自动重载。" >&2
+    return 0
+}
+
 # 初始状态：
 # IPV6_STATE 保存最终生效的状态；CANDIDATE 保存当前待确认的候选状态。
 # STABLE_COUNT 记录候选状态连续检测到的次数。
@@ -518,6 +549,9 @@ print_final_config
 echo "SmartDNS 正在启动，地区模式=$SERVER_REGION..."
 /usr/sbin/smartdns -R -f -x -c "$FINAL_CONF" &
 SMARTDNS_PID=$!
+# 启动后的配置尚未确认，下一监控周期确认存活后才保存为回滚基线；若启动即失败则回滚。
+RELOAD_PENDING="yes"
+rm -f "$RELOAD_FAILED_FLAG"
 
 # shellcheck disable=SC2329
 # 收到 TERM/INT 时先解除自身 trap，避免重复触发；再向 SmartDNS 发送 TERM。
@@ -530,7 +564,20 @@ shutdown() {
 }
 trap shutdown TERM INT
 
-while kill -0 "$SMARTDNS_PID" 2>/dev/null; do
+while true; do
+    if kill -0 "$SMARTDNS_PID" 2>/dev/null; then
+        # SmartDNS 仍在运行：上一轮提交的新配置已通过一个监控周期，确认生效。
+        if [ "$RELOAD_PENDING" = "yes" ]; then
+            commit_config
+            RELOAD_PENDING="no"
+        fi
+    elif [ "$RELOAD_PENDING" = "yes" ] && rollback_config; then
+        # 新配置使 SmartDNS 退出，已回滚并重新启动；回滚后的配置不再待确认。
+        RELOAD_PENDING="no"
+    else
+        # SmartDNS 正常退出，或无法回滚：结束入口脚本，交由容器重启策略处理。
+        break
+    fi
     # NEED_RELOAD 用于合并 IPv6 状态变化和外部配置变化。
     # 同一监测周期内同时变化时只生成一次配置并发送一次 SIGHUP。
     NEED_RELOAD="no"
@@ -574,14 +621,17 @@ while kill -0 "$SMARTDNS_PID" 2>/dev/null; do
         print_final_config
 
         if kill -HUP "$SMARTDNS_PID" 2>/dev/null; then
-            echo "已向 SmartDNS（PID $SMARTDNS_PID）发送 SIGHUP 重载信号。"
+            RELOAD_PENDING="yes"
+            echo "已向 SmartDNS（PID $SMARTDNS_PID）发送 SIGHUP 重载信号，将在下一周期确认。"
         else
             echo "无法发送 SIGHUP：SmartDNS 当前未运行。" >&2
         fi
     fi
 
     # 检测到 SmartDNS 退出时不能依赖此 sleep 保持循环，下一轮条件会自动退出。
-    sleep "$IPV6_CHECK_INTERVAL"
+    # 后台 sleep + wait：收到 TERM/INT 时 wait 立即返回并执行 trap，不必等待整个检测间隔。
+    sleep "$IPV6_CHECK_INTERVAL" &
+    wait "$!" 2>/dev/null
 done
 
 # wait 等待 SmartDNS/监控进程退出，并把其退出状态交还给容器运行时。
