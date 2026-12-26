@@ -41,7 +41,7 @@ services:
 
   ag:
     <<: *common
-    image: ghcr.io/xtls/xray-core:latest
+    image: ${IMAGE_PREFIX_DOMAIN}renkx/xray:latest
     container_name: ag
     hostname: ag
     volumes:
