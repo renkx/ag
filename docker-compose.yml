@@ -63,6 +63,12 @@ services:
       - ./conf/default:/conf:ro
       - ./conf/smartdns/entrypoint.sh:/entrypoint.sh:ro
     restart: always
+    logging:
+      driver: "json-file"
+      options:
+        max-size: "1m"
+        max-file: "3"
+    entrypoint: ["/bin/sh", "/entrypoint.sh"]
     healthcheck:
       # 回滚后存在失败标记即报告 unhealthy；修复外部配置并成功重载后标记自动清除。
       test: ["CMD-SHELL", "test ! -f /etc/smartdns/.reload-failed"]
