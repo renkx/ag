@@ -46,6 +46,7 @@ services:
     hostname: ag
     volumes:
       - ./conf/default:/etc/xray/:rw
+      - /root/geodata-ag:/usr/local/share/xray:rw
     command: -config /etc/xray/config.json
     environment:
       - TZ=Asia/Shanghai
