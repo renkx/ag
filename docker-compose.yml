@@ -1,9 +1,27 @@
+# Compose Specification 格式，不写顶层 version（该字段已废弃，写了会产生警告）。
+# 变量由 deploy.sh 通过 --env-file 传入（default.env、conf/default/docker.env）。
+
+# 扩展字段：定义一次，下面各服务用 YAML 锚点和合并键 (<<) 复用
+x-logging: &default-logging
+  driver: "json-file"
+  options:
+    # 单个日志文件最大 1MB，最多保留 3 个文件
+    max-size: "1m"
+    max-file: "3"
+
+x-common: &common
+  # init 进程负责回收僵尸进程并转发信号
+  init: true
+  # 容器退出后自动重启（Docker 重启、宿主机重启后也会拉起）
+  restart: always
+  logging: *default-logging
+
 services:
   nginx:
+    <<: *common
     image: ${IMAGE_PREFIX_DOMAIN}renkx/nginx:latest
     container_name: nginx
     hostname: nginx
-    init: true
     volumes:
       # 容器共享目录
       - /ag-data:/conf:rw
@@ -12,43 +30,32 @@ services:
       - ./www:/www/:rw
       - ./conf/default/nginx:/etc/nginx/conf.d/:rw
       - ./conf/nginx/nginx.conf:/etc/nginx/nginx.conf:ro
-      # 日志，需要fail2ban处理日志
+      # 日志，需要 fail2ban 处理
       - /var/log/nginx/:/var/log/nginx/:rw
       # 公共配置
       - ./conf/nginx/common:/common:ro
-    restart: always
     environment:
       TZ: "Asia/Shanghai"
-    logging:
-      driver: "json-file"
-      options:
-        max-size: "1m"
-        max-file: "3"
+    # 直接使用宿主机网络栈，端口无需映射
     network_mode: "host"
 
   ag:
+    <<: *common
     image: ${IMAGE_PREFIX_DOMAIN}renkx/xray:latest
     container_name: ag
     hostname: ag
-    init: true
     volumes:
       - ./conf/default:/etc/xray/:rw
       - ./conf/ag/entrypoint.sh:/entrypoint.sh:rw
-    restart: always
-    logging:
-      driver: "json-file"
-      options:
-        max-size: "1m"
-        max-file: "3"
     network_mode: "host"
 
   sd:
-    # 用的 pymumu/smartdns:latest
+    <<: *common
+    # 镜像为 pymumu/smartdns:latest
     image: ${IMAGE_PREFIX_DOMAIN}renkx/smartdns:latest
     container_name: sd
     hostname: sd
-    init: true
-    # tcp-syn 测速需要原始套接字；NET_RAW 比 privileged 更精确地授予该能力。
+    # tcp-syn 测速需要原始套接字，NET_RAW 比 privileged 更精确地授予该能力
     cap_add:
       - NET_RAW
     environment:
@@ -62,15 +69,9 @@ services:
       # 外部配置目录：宿主机 ./conf/default 挂载为容器内 /conf，SmartDNS 外部配置放在 ./conf/default/smartdns/ 下
       - ./conf/default:/conf:ro
       - ./conf/smartdns/entrypoint.sh:/entrypoint.sh:ro
-    restart: always
-    logging:
-      driver: "json-file"
-      options:
-        max-size: "1m"
-        max-file: "3"
     entrypoint: ["/bin/sh", "/entrypoint.sh"]
     healthcheck:
-      # 回滚后存在失败标记即报告 unhealthy；修复外部配置并成功重载后标记自动清除。
+      # 回滚后存在失败标记即报告 unhealthy；修复外部配置并成功重载后标记自动清除
       test: ["CMD-SHELL", "test ! -f /etc/smartdns/.reload-failed"]
       interval: 30s
       timeout: 5s
@@ -78,17 +79,12 @@ services:
     network_mode: "host"
 
   realm:
+    <<: *common
     image: ${IMAGE_PREFIX_DOMAIN}renkx/realm2:latest
     container_name: realm
     hostname: realm
-    init: true
     volumes:
       - ./conf/default/realm.toml:/etc/realm/realm.toml:rw
-    restart: always
-    logging:
-      driver: "json-file"
-      options:
-        max-size: "1m"
-        max-file: "3"
+    # 传给镜像 ENTRYPOINT 的启动参数
     command: -c /etc/realm/realm.toml
     network_mode: "host"
