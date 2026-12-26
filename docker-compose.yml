@@ -78,6 +78,22 @@ services:
       retries: 1
     network_mode: "host"
 
+  # 自动更新镜像：默认监控本机所有运行中的容器，发现新镜像后拉取并用原配置重建容器
+  watchtower:
+    <<: *common
+    image: nickfedor/watchtower:latest
+    container_name: watchtower
+    hostname: watchtower
+    environment:
+      TZ: "Asia/Shanghai"
+      # 6 段 cron（秒 分 时 日 月 周），每小时的第 17 分检查一次，避开整点（GHCR 限流高峰）
+      WATCHTOWER_SCHEDULE: "0 17 * * * *"
+      # 更新后删除旧镜像，避免磁盘占用增长
+      WATCHTOWER_CLEANUP: "true"
+    volumes:
+      # 需要访问 Docker API 才能管理其他容器（等同于 root 权限，注意保护）
+      - /var/run/docker.sock:/var/run/docker.sock
+
   realm:
     <<: *common
     image: ${IMAGE_PREFIX_DOMAIN}renkx/realm2:latest
