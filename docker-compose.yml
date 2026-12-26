@@ -41,12 +41,14 @@ services:
 
   ag:
     <<: *common
-    image: ${IMAGE_PREFIX_DOMAIN}renkx/xray:latest
+    image: ghcr.io/xtls/xray-core:latest
     container_name: ag
     hostname: ag
     volumes:
       - ./conf/default:/etc/xray/:rw
-      - ./conf/ag/entrypoint.sh:/entrypoint.sh:rw
+    command: -config /etc/xray/config.json
+    environment:
+      - TZ=Asia/Shanghai
     network_mode: "host"
 
   sd:
