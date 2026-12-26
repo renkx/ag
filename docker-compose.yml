@@ -81,7 +81,7 @@ services:
   # 自动更新镜像：默认监控本机所有运行中的容器，发现新镜像后拉取并用原配置重建容器
   wt:
     <<: *common
-    image: nickfedor/watchtower:latest
+    image: ${IMAGE_PREFIX_DOMAIN}renkx/watchtower:latest
     container_name: wt
     hostname: wt
     environment:
@@ -93,14 +93,3 @@ services:
     volumes:
       # 需要访问 Docker API 才能管理其他容器（等同于 root 权限，注意保护）
       - /var/run/docker.sock:/var/run/docker.sock
-
-  realm:
-    <<: *common
-    image: ${IMAGE_PREFIX_DOMAIN}renkx/realm2:latest
-    container_name: realm
-    hostname: realm
-    volumes:
-      - ./conf/default/realm.toml:/etc/realm/realm.toml:rw
-    # 传给镜像 ENTRYPOINT 的启动参数
-    command: -c /etc/realm/realm.toml
-    network_mode: "host"
