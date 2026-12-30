@@ -597,10 +597,16 @@ $LISTEN_BLOCK
 
 # 日志级别 fatal,error,warn,notice,info,debug 默认error
 log-level warn
-# 日志写入持久化目录（宿主机 /var/cache/smartdns/logs），容器重建后仍可查看历史错误
+# 日志写入持久化目录（宿主机 /var/cache/smartdns/logs），容器重建后仍可查看历史错误。
+# 注意：这里的容量由 SmartDNS 自己的 log-size x log-num 控制，与 compose 的 logging.max-size 无关；
+# 后者只限制 Docker json-file（即 stdout/stderr，由 -x 输出）。两套机制各自独立轮转，均有上限。
 log-file $LOG_FILE_PATH
-# 单个日志文件大小上限（支持 k/m/g 后缀，SmartDNS 默认 128k）
+# 单个日志文件大小上限（支持 k/m/g 后缀）与保留份数；超出后旧文件自动 gzip 压缩并滚动删除。
+# 显式写出而不依赖内置默认（128k / 8），避免上游默认值变化导致占用失控；
+# 按 128k x 8 计算，未压缩峰值约 1MB，实测压缩后实际占用远低于此。
+# 警告：log-num 设为 0 是完全关闭文件日志，不是不限制数量的意思。
 log-size 128k
+log-num 8
 
 # 缓存条目数上限（0 为禁用，-1 为自动按内存推导）
 cache-size 65536
