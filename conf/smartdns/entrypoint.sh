@@ -47,6 +47,19 @@
 # LAN_ALLOW_CIDRS：
 #   lan 模式下额外放行的客户端网段，空格分隔，例如 "192.168.50.0/24 10.10.0.0/16"。
 #   脚本始终额外放行回环、RFC1918 私有段和 IPv6 ULA/link-local，无需在此重复。
+# LOG_LEVEL：
+#   保底模板的日志级别，未设置时默认 info，外部 smartdns.conf 中的 log-level 会覆盖它。
+#   info 会记录每次查询的分流结果，例如
+#     request: www.jobuse.cn, qtype: 1, group: ddns
+#     result: www.jobuse.cn, type: A, group: ddns, rcode: NOERROR, ttl: 216, ip: ...
+#   可直接看出域名命中了哪个 nameserver 组；要看到具体上游服务器需设为 debug
+#   （debug 会输出全部上游收发，量大很多）。
+#   实测开销：未命中缓存约 376 字节/查询、缓存命中约 149 字节/查询，p50 延迟 +0.03ms，可忽略。
+#   info/debug 级别会自动关闭 -x（屏幕输出），避免查询记录淹没 docker logs 并挤掉 ERROR/WARN；
+#   此时致命错误仍会出现在 docker logs，查询记录请看下面的日志文件。
+#   日志位置：容器内 /var/cache/logs/smartdns.log，对应宿主机 /var/cache/smartdns/logs/smartdns.log。
+#   轮转由 SmartDNS 自身负责（实测 log-size 1024k x log-num 8 时自动 gzip，压缩比约 10:1），
+#   与 Compose 的 json-file max-size 无关，后者只限制 docker logs 的 stdout 部分。
 # 外部配置目录：
 #   /conf/smartdns/smartdns.conf：可选的主配置；同名键覆盖保底模板，模板没有的键追加到末尾。
 #   注意：合并按“每行第一个 token”分组，bind 与 bind-tcp 是两个不同的键。
@@ -89,6 +102,32 @@ CACHE_FILE_PATH="/var/cache/smartdns.cache"
 # 会直接输出 "Server is already running" 并退出，被误判为配置致命错误。
 # 预检会先确认该端口空闲，被占用时直接跳过预检，避免把端口冲突误判成配置错误。
 PREFLIGHT_PORT="${PREFLIGHT_PORT:-15353}"
+
+# LOG_LEVEL：保底模板的日志级别，外部 smartdns.conf 中的 log-level 会覆盖它。
+# info 会为每次查询输出多行记录（含分流命中的 nameserver 组），实测约 376 字节/未命中查询、
+# 149 字节/缓存命中查询，p50 延迟仅增加 0.03ms，家用场景开销可忽略。
+LOG_LEVEL="${LOG_LEVEL:-info}"
+case "$LOG_LEVEL" in
+    off|fatal|error|warn|notice|info|debug)
+        ;;
+    *)
+        echo "无效的 LOG_LEVEL=$LOG_LEVEL，已回退为 info。"
+        LOG_LEVEL="info"
+        ;;
+esac
+
+# 日志容量随级别调整：info/debug 会产生大量查询记录，需要更大的单文件与更多份数才能留住历史。
+# 实测 1M x 8 在 info 级约可保留 2 万多条查询，轮转后自动 gzip（压缩比约 10:1），磁盘实际占用远低于名义值。
+case "$LOG_LEVEL" in
+    info|debug)
+        LOG_SIZE="${LOG_SIZE:-1024k}"
+        LOG_NUM="${LOG_NUM:-8}"
+        ;;
+    *)
+        LOG_SIZE="${LOG_SIZE:-128k}"
+        LOG_NUM="${LOG_NUM:-8}"
+        ;;
+esac
 
 # 检查间隔、防抖次数和 IPv6 策略均可通过 Compose 环境变量覆盖。
 # 未设置时分别使用 30 秒、连续 3 次和 auto。
@@ -264,6 +303,7 @@ config_signature() {
         # 监听模式和放行网段会改变生成的 bind/ACL 指令，必须纳入签名，否则改环境变量后不会重载。
         printf 'LISTEN_MODE=%s\n' "$LISTEN_MODE"
         printf 'LAN_ALLOW_CIDRS=%s\n' "$LAN_ALLOW_CIDRS"
+        printf 'LOG_LEVEL=%s\nLOG_SIZE=%s\nLOG_NUM=%s\n' "$LOG_LEVEL" "$LOG_SIZE" "$LOG_NUM"
         # 单个主配置文件有变化时输出其校验和；不存在时固定记为 absent。
         printf 'smartdns.conf='
         if [ -f "$EXTERNAL_DIR/smartdns.conf" ]; then
@@ -595,18 +635,22 @@ generate_config() {
 # 监听地址（LISTEN_MODE=$LISTEN_MODE）
 $LISTEN_BLOCK
 
-# 日志级别 fatal,error,warn,notice,info,debug 默认error
-log-level warn
-# 日志写入持久化目录（宿主机 /var/cache/smartdns/logs），容器重建后仍可查看历史错误。
+# 日志级别 fatal,error,warn,notice,info,debug 默认error。
+# info 级会为每次查询输出多行记录，可直接看出分流域名走了哪个 nameserver 组：
+#   request: www.jobuse.cn, qtype: 1, group: ddns
+#   result:  www.jobuse.cn, client: 127.0.0.1, qtype: 1, group: ddns, time: 715ms
+# 要看具体上游 IP 需要 debug 级（send query to server 1.1.1.1:853），日志量更大，不建议常开。
+log-level $LOG_LEVEL
+# 日志写入持久化目录（宿主机 /var/cache/smartdns/logs），容器重建后仍可查看历史查询记录。
 # 注意：这里的容量由 SmartDNS 自己的 log-size x log-num 控制，与 compose 的 logging.max-size 无关；
 # 后者只限制 Docker json-file（即 stdout/stderr，由 -x 输出）。两套机制各自独立轮转，均有上限。
 log-file $LOG_FILE_PATH
 # 单个日志文件大小上限（支持 k/m/g 后缀）与保留份数；超出后旧文件自动 gzip 压缩并滚动删除。
-# 显式写出而不依赖内置默认（128k / 8），避免上游默认值变化导致占用失控；
-# 按 128k x 8 计算，未压缩峰值约 1MB，实测压缩后实际占用远低于此。
+# 按 LOG_LEVEL 取值：实测 info 级约 376 字节/未命中查询、149 字节/缓存命中查询，
+# 1M x 8 约可保留 2 万多条查询；warn/error 级几乎不产生查询记录，128k x 8 足够。
 # 警告：log-num 设为 0 是完全关闭文件日志，不是不限制数量的意思。
-log-size 128k
-log-num 8
+log-size $LOG_SIZE
+log-num $LOG_NUM
 
 # 缓存条目数上限（0 为禁用，-1 为自动按内存推导）
 cache-size 65536
@@ -839,6 +883,26 @@ commit_config() {
     fi
 }
 
+# -x 会把日志同时写到 stdout。tlog 的屏幕输出与文件输出共用同一个级别、无法单独过滤，
+# 所以 info/debug 级别下若开启 -x，docker logs 会被查询记录淹没，Compose 的 max-size 1m
+# 轮转很快会把真正需要关注的 ERROR/WARN 挤出历史。此时关闭 -x，查询记录只看日志文件。
+# warn/error/fatal/off 级别输出量很小，保留 -x 便于在 docker logs 里直接看到问题。
+# 注意：即使不带 -x，"unsupported config"/"load config failed"/"bind ip address invalid"
+# 这类启动期错误仍会通过早期 printf 出现在 docker logs 中，不会漏掉致命错误。
+if [ "$LOG_LEVEL" = "info" ] || [ "$LOG_LEVEL" = "debug" ]; then
+    SMARTDNS_ARGS="-R -f"
+else
+    SMARTDNS_ARGS="-R -f -x"
+fi
+
+# 启动 SmartDNS 后台进程并记录 PID（首次启动与回滚重启共用）。
+# SMARTDNS_ARGS 是固定的 "-R -f" 或 "-R -f -x"，需要按空格分词展开成多个参数。
+start_smartdns() {
+    # shellcheck disable=SC2086
+    "$SMARTDNS_BIN" $SMARTDNS_ARGS -c "$FINAL_CONF" &
+    SMARTDNS_PID=$!
+}
+
 # rollback_config：新配置导致 SmartDNS 退出时，恢复上一份已确认的配置并重新启动。
 # 成功回滚时创建失败标记并输出 ERROR 日志；没有可用基线时返回非 0，入口脚本随之退出。
 rollback_config() {
@@ -849,8 +913,7 @@ rollback_config() {
     echo "[ERROR] SmartDNS 加载新配置失败，正在回滚到上一份可用配置：$LAST_GOOD_CONF" >&2
     cp "$LAST_GOOD_CONF" "$FINAL_CONF.rollback" && mv -f "$FINAL_CONF.rollback" "$FINAL_CONF" || return 1
     touch "$RELOAD_FAILED_FLAG"
-    "$SMARTDNS_BIN" -R -f -x -c "$FINAL_CONF" &
-    SMARTDNS_PID=$!
+    start_smartdns
     echo "[ERROR] 已使用上一份可用配置重新启动 SmartDNS（PID $SMARTDNS_PID），修复外部配置后保存即可自动重载。" >&2
     return 0
 }
@@ -905,9 +968,11 @@ fi
 # --- 5. 启动并持续监控 IPv6 状态 ---
 # -R：SmartDNS 子进程崩溃或收到重载信号时，由官方监控进程重新拉起。
 # 入口脚本保留在容器中运行，以便持续监测网络和外部配置变化。
-echo "SmartDNS 正在启动，地区模式=$SERVER_REGION..."
-"$SMARTDNS_BIN" -R -f -x -c "$FINAL_CONF" &
-SMARTDNS_PID=$!
+echo "SmartDNS 正在启动，地区模式=$SERVER_REGION，日志级别=$LOG_LEVEL..."
+if [ "$LOG_LEVEL" = "info" ] || [ "$LOG_LEVEL" = "debug" ]; then
+    echo "查询记录见容器内 $LOG_FILE_PATH（已挂载到宿主机持久目录），docker logs 仅保留致命错误。"
+fi
+start_smartdns
 # 启动后的配置尚未确认，下一监控周期确认存活后才保存为回滚基线；若启动即失败则回滚。
 RELOAD_PENDING="yes"
 if [ "$PREFLIGHT_FAILED" = "no" ]; then

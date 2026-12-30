@@ -79,6 +79,9 @@ services:
       # lan 模式下额外放行的网段，例如 "192.168.50.0/24 10.10.0.0/16"
       # 回环、RFC1918 和 IPv6 ULA/link-local 由脚本自动放行，无需重复
       - LAN_ALLOW_CIDRS=${SD_LAN_ALLOW_CIDRS:-}
+      # 日志级别，脚本默认 info：记录每次查询命中的 nameserver 组，便于排查分流。
+      # info/debug 时自动关闭 stdout，查询记录写在挂载的日志文件里，docker logs 只留致命错误。
+      - LOG_LEVEL=${SD_LOG_LEVEL:-info}
     volumes:
       - /var/cache/smartdns:/var/cache:rw
       # 外部配置目录：宿主机 ./conf/default 挂载为容器内 /conf，SmartDNS 外部配置放在 ./conf/default/smartdns/ 下
