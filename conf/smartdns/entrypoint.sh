@@ -376,14 +376,14 @@ refresh_upstream_config() {
         if [ "$SERVER_REGION" = "CN" ]; then
             UPSTREAM_FINAL="$INTERNAL_DIR/upstream-internal.conf"
             cat > "$UPSTREAM_FINAL" <<EOF
-# bootstrap：只用于解析域名上游，不参与普通查询
-server-tcp 223.5.5.5 -bootstrap-dns
-server-tcp 223.6.6.6 -bootstrap-dns
+# bootstrap：只用于解析域名上游，不参与普通查询，用853防止53被劫持
+server-tls 223.5.5.5 -bootstrap-dns
+server-tls 223.6.6.6 -bootstrap-dns
 EOF
             if [ "$IPV6_USABLE" = "yes" ]; then
                 cat >> "$UPSTREAM_FINAL" <<EOF
-server-tcp 2400:3200::1 -bootstrap-dns
-server-tcp 2400:3200:baba::1 -bootstrap-dns
+server-tls 2400:3200::1 -bootstrap-dns
+server-tls 2400:3200:baba::1 -bootstrap-dns
 EOF
             fi
             cat >> "$UPSTREAM_FINAL" <<EOF
@@ -406,14 +406,14 @@ EOF
         else
             UPSTREAM_FINAL="$INTERNAL_DIR/upstream-internal.conf"
             cat > "$UPSTREAM_FINAL" <<EOF
-# bootstrap：用于解析域名上游，不参与普通查询
-server-tcp 1.1.1.1 -bootstrap-dns
-server-tcp 8.8.8.8 -bootstrap-dns
+# bootstrap：用于解析域名上游，不参与普通查询，用853防止53被劫持
+server-tls 1.1.1.1 -bootstrap-dns
+server-tls 8.8.8.8 -bootstrap-dns
 EOF
             if [ "$IPV6_USABLE" = "yes" ]; then
                 cat >> "$UPSTREAM_FINAL" <<EOF
-server-tcp 2001:4860:4860::8888 -bootstrap-dns
-server-tcp 2001:4860:4860::8844 -bootstrap-dns
+server-tls 2001:4860:4860::8888 -bootstrap-dns
+server-tls 2001:4860:4860::8844 -bootstrap-dns
 EOF
             fi
             cat >> "$UPSTREAM_FINAL" <<EOF
