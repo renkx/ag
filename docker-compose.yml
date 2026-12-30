@@ -62,23 +62,44 @@ services:
     cap_add:
       - NET_RAW
     environment:
+      # 镜像基于 busybox:stable-musl，没有 /usr/share/zoneinfo，因此 TZ 只能用 POSIX 格式；
+      # Asia/Shanghai 这类名称会被 musl 静默忽略，日志时间退回 UTC。CST-8 即东八区。
+      - TZ=CST-8
       - SERVER_REGION=${SD_SERVER_REGION:-GLOBAL}
       - IPV6_MODE=${SD_IPV6_MODE:-auto}
-      - IPV6_CHECK_INTERVAL=${SD_IPV6_CHECK_INTERVAL:-10}
+      - IPV6_CHECK_INTERVAL=${SD_IPV6_CHECK_INTERVAL:-30}
       - IPV6_STABLE_CHECKS=${SD_IPV6_STABLE_CHECKS:-3}
       - SPEED_MODE=${SD_SPEED_MODE:-tcp-syn:443,tcp-syn:80,ping}
+      # TTL 下限（秒），脚本默认 60：只兜住 TTL 极短的动态记录，不影响上游本就较长的 TTL
+      - RR_TTL_MIN=${SD_RR_TTL_MIN:-60}
+      # 重载前预检使用的临时端口，需避开实际监听端口
+      - PREFLIGHT_PORT=${SD_PREFLIGHT_PORT:-15353}
+      # localhost=仅本机（xray Private DNS）；lan=开放局域网并自动启用客户端 ACL
+      - LISTEN_MODE=${SD_LISTEN_MODE:-localhost}
+      # lan 模式下额外放行的网段，例如 "192.168.50.0/24 10.10.0.0/16"
+      # 回环、RFC1918 和 IPv6 ULA/link-local 由脚本自动放行，无需重复
+      - LAN_ALLOW_CIDRS=${SD_LAN_ALLOW_CIDRS:-}
     volumes:
       - /var/cache/smartdns:/var/cache:rw
       # 外部配置目录：宿主机 ./conf/default 挂载为容器内 /conf，SmartDNS 外部配置放在 ./conf/default/smartdns/ 下
       - ./conf/default:/conf:ro
       - ./conf/smartdns/entrypoint.sh:/entrypoint.sh:ro
+      # 官方镜像声明了 VOLUME /etc/smartdns 和 /var/lib/smartdns：不显式挂载时，
+      # 每次重建容器都会新建 2 个匿名卷且 docker rm 不会删除，配合 watchtower 会持续累积。
+      # 这里用命名卷固定下来，既消除泄漏又保留容器重建后的状态。
+      - sd-etc:/etc/smartdns
+      - sd-lib:/var/lib/smartdns
     entrypoint: ["/bin/sh", "/entrypoint.sh"]
     healthcheck:
-      # 回滚后存在失败标记即报告 unhealthy；修复外部配置并成功重载后标记自动清除
-      test: ["CMD-SHELL", "test ! -f /etc/smartdns/.reload-failed"]
+      # 同时校验：1) DNS 端口真实可连通（原探针只看标记文件，SmartDNS 僵死时为 healthy）；
+      # 2) 回滚或预检失败标记不存在。修复外部配置并成功重载后标记自动清除。
+      # 注意：探针依赖保底模板的 127.0.0.1:53，外部配置改端口时需同步调整此处。
+      test: ["CMD-SHELL", "nc -z -w2 127.0.0.1 53 && test ! -f /etc/smartdns/.reload-failed"]
       interval: 30s
       timeout: 5s
-      retries: 1
+      # 首次启动和重载由监控进程重启子进程，留出缓冲避免误报
+      start_period: 25s
+      retries: 2
     network_mode: "host"
 
   # 自动更新镜像：默认监控本机所有运行中的容器，发现新镜像后拉取并用原配置重建容器
@@ -96,3 +117,11 @@ services:
     volumes:
       # 需要访问 Docker API 才能管理其他容器（等同于 root 权限，注意保护）
       - /var/run/docker.sock:/var/run/docker.sock
+
+# sd 服务用到的命名卷：官方镜像声明了 /etc/smartdns 和 /var/lib/smartdns 两个 VOLUME，
+# 不在此处固定就会在每次容器重建时产生匿名卷（watchtower 每日重建会不断累积）。
+volumes:
+  sd-etc:
+    name: sd-etc
+  sd-lib:
+    name: sd-lib

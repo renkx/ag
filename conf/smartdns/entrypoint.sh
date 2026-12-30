@@ -13,7 +13,8 @@
 #   未设置时默认 auto；无效值也会回退到 auto。
 # IPV6_CHECK_INTERVAL：
 #   auto 模式下网络状态和外部配置文件的检测间隔，单位为秒。
-#   未设置时默认 10 秒；非法值回退为 10 秒，低于 1 秒会按 1 秒处理。
+#   未设置时默认 30 秒；非法值回退为 30 秒，低于 1 秒会按 1 秒处理。
+#   该间隔同时决定外部配置的生效延迟（重载为轮询式，非 inotify）。
 # IPV6_STABLE_CHECKS：
 #   auto 模式下 IPv6 状态变化需要连续确认的检测次数。
 #   未设置时默认 3；连续状态一致后才重载，防止网络短暂抖动。
@@ -24,13 +25,41 @@
 #   官方源码在无 RAW socket 权限时会把 tcp-syn 自动回退为普通 tcp。
 #   可设置为 ping、tcp:443、tcp-syn:443、none 等官方支持的模式。
 #   若提供外部 /conf/smartdns/smartdns.conf，同名键会覆盖保底模板中的 speed-check-mode。
+# RR_TTL_MIN：
+#   SmartDNS 内置默认 600，会抬高所有上游响应的 TTL 下限
+#   （实测上游 google.com TTL 86，默认配置下经 SmartDNS 返回 600）。
+#   脚本默认改为 60：低于真实 TTL 时不干扰（实测 cloudflare.com 上游 216 → 仍返回 217），
+#   只兜住 TTL 极短的动态记录，避免客户端频繁重查；设为 0 表示完全不设下限。
+# PREFLIGHT_PORT：
+#   重载前预检试加载配置时使用的临时 UDP 端口，需避开真实监听端口。
+#   未设置时默认 15353；非法或超范围时回退为 15353。
+#   若该端口已被占用，预检会自动跳过（返回“跳过”而非“失败”），避免把端口冲突误判成配置错误。
+# LISTEN_MODE：
+#   localhost：只监听 127.0.0.1（默认），适合仅给本机 xray 做 Private DNS。
+#   lan：监听所有地址并启用 SmartDNS 客户端 ACL，供局域网其他机器使用该 DNS。
+#     实测语义：acl-enable yes 表示默认拒绝，未匹配任何 client-rules 的客户端返回 REFUSED；
+#     client-rules <cidr> -acl 才是放行该网段，两者必须同时存在，缺一不可。
+#     IPv6 可用时绑定 [::]:53（Linux 下该套接字同时接受 IPv4 连接，已实测），
+#     IPv6 不可用时退回 0.0.0.0:53；不能同时绑定两者，否则 Address already in use 导致启动失败。
+#     注意：外部 smartdns.conf 若自带 client-rules 或 acl-enable，会整体替换模板中的同名键，
+#     可能意外收紧放行范围导致局域网被拒；此时脚本会在日志中告警。
+#   无效值回退为 localhost。
+# LAN_ALLOW_CIDRS：
+#   lan 模式下额外放行的客户端网段，空格分隔，例如 "192.168.50.0/24 10.10.0.0/16"。
+#   脚本始终额外放行回环、RFC1918 私有段和 IPv6 ULA/link-local，无需在此重复。
 # 外部配置目录：
 #   /conf/smartdns/smartdns.conf：可选的主配置；同名键覆盖保底模板，模板没有的键追加到末尾。
+#   注意：合并按“每行第一个 token”分组，bind 与 bind-tcp 是两个不同的键。
+#   外部只写 bind 时，模板中的 bind-tcp 仍保留 127.0.0.1:53，会造成 UDP/TCP 监听不一致；
+#   改监听地址或端口时必须同时给出 bind 和 bind-tcp 两行。
 #   /conf/smartdns/upstream.conf：可选的上游配置，存在时优先使用。
 #   /conf/smartdns/ddns-rules.conf：可选的 DDNS 分流规则。
 #   /conf/smartdns/conf.d/*.conf：可选的附加配置，启动和配置变化时都会自动加载。
 # 对上述外部配置及目录下的 conf.d/*.conf 的内容变化，脚本会自动重生成配置并重载。
-# 新配置导致 SmartDNS 退出时自动回滚到上一份可用配置，输出 ERROR 日志，并创建 /etc/smartdns/.reload-failed，
+# 重载前先做配置预检（preflight）：用临时端口试加载新配置，捕获 SmartDNS 不会退出的静默错误，
+# 例如拼错的指令（unsupported config at ...）和非法取值（如 cache-size notanumber，SmartDNS 不报错直接沿用默认）。
+# 预检失败时保留上一份可用配置、不发送 SIGHUP，并创建 /etc/smartdns/.reload-failed。
+# 新配置仍导致 SmartDNS 退出时自动回滚到上一份可用配置，输出 ERROR 日志，同样创建该标记文件，
 # compose 的 healthcheck 会将容器标记为 unhealthy（docker ps 可见）。
 
 # 路径变量：容器内部目录、宿主机挂载目录和最终配置位置。
@@ -46,14 +75,35 @@ FINAL_CONF="$INTERNAL_DIR/smartdns.conf"
 INTERNAL_TEMPLATE="$INTERNAL_DIR/smartdns-internal.conf"
 # LAST_GOOD_CONF：最近一次确认可正常运行的配置，重载失败时用于回滚。
 LAST_GOOD_CONF="$INTERNAL_DIR/smartdns-last-good.conf"
-# RELOAD_FAILED_FLAG：回滚时创建的标记文件，compose healthcheck 据此将容器标记为 unhealthy。
+# RELOAD_FAILED_FLAG：回滚或预检失败时创建的标记文件，compose healthcheck 据此将容器标记为 unhealthy。
 RELOAD_FAILED_FLAG="$INTERNAL_DIR/.reload-failed"
+# SMARTDNS_BIN：SmartDNS 可执行文件；/usr/sbin/smartdns 在官方镜像里是指向 run-smartdns 的符号链接。
+SMARTDNS_BIN="/usr/sbin/smartdns"
+# 持久化日志与缓存：compose 将宿主机 /var/cache/smartdns 挂载为容器内 /var/cache，
+# 因此日志与缓存写入 /var/cache 下即可持久化，容器重建后仍可保留；不新增挂载点。
+# 日志放在 /var/cache/logs（宿主机 /var/cache/smartdns/logs），避免与缓存文件混放。
+LOG_FILE_PATH="/var/cache/logs/smartdns.log"
+CACHE_FILE_PATH="/var/cache/smartdns.cache"
+# PREFLIGHT_PORT：预检试加载配置时使用的临时监听端口。
+# 预检必须带 -p - 禁止写 pid 文件：否则 SmartDNS 检测到 /run/smartdns.pid 中正在运行的实例，
+# 会直接输出 "Server is already running" 并退出，被误判为配置致命错误。
+# 预检会先确认该端口空闲，被占用时直接跳过预检，避免把端口冲突误判成配置错误。
+PREFLIGHT_PORT="${PREFLIGHT_PORT:-15353}"
 
 # 检查间隔、防抖次数和 IPv6 策略均可通过 Compose 环境变量覆盖。
-# 未设置时分别使用 10 秒、连续 3 次和 auto。
-IPV6_CHECK_INTERVAL="${IPV6_CHECK_INTERVAL:-10}"
+# 未设置时分别使用 30 秒、连续 3 次和 auto。
+IPV6_CHECK_INTERVAL="${IPV6_CHECK_INTERVAL:-30}"
 IPV6_STABLE_CHECKS="${IPV6_STABLE_CHECKS:-3}"
 IPV6_MODE="${IPV6_MODE:-auto}"
+# RR_TTL_MIN：SmartDNS 默认 600 会抬高所有响应的 TTL 下限；设为 0 表示不设下限。
+# 外部 smartdns.conf 中的 rr-ttl-min 会覆盖此值（同名键替换机制）。
+# 默认 60：实测 rr-ttl-min 0 时长 TTL 域名（cloudflare.com 216）能原样保留，
+# 说明下限不影响高于它的 TTL；设 60 只为兜住 TTL 极短的动态记录，避免客户端频繁重查。
+RR_TTL_MIN="${RR_TTL_MIN:-60}"
+# LISTEN_MODE：localhost（默认）仅本机；lan 开放局域网并启用客户端 ACL。
+LISTEN_MODE="${LISTEN_MODE:-localhost}"
+# LAN_ALLOW_CIDRS：lan 模式下额外放行的客户端网段（空格分隔）。
+LAN_ALLOW_CIDRS="${LAN_ALLOW_CIDRS:-}"
 # SPEED_MODE 只用于无外部 smartdns.conf 时生成保底模板；外部模板中的指令优先。
 SPEED_MODE="${SPEED_MODE:-tcp-syn:443,tcp-syn:80,ping}"
 # SERVER_REGION 部署时由 Compose/运维手动指定，不做自动地理识别。
@@ -77,8 +127,8 @@ esac
 # IPV6_CHECK_INTERVAL 非数字或小于 1 时自动修正为安全的默认值。
 case "$IPV6_CHECK_INTERVAL" in
     ''|*[!0-9]*)
-        echo "无效的 IPV6_CHECK_INTERVAL=$IPV6_CHECK_INTERVAL，已回退为 10 秒。"
-        IPV6_CHECK_INTERVAL=10
+        echo "无效的 IPV6_CHECK_INTERVAL=$IPV6_CHECK_INTERVAL，已回退为 30 秒。"
+        IPV6_CHECK_INTERVAL=30
         ;;
 esac
 
@@ -109,6 +159,41 @@ case "$IPV6_MODE" in
         ;;
 esac
 
+# LISTEN_MODE 只接受 localhost 和 lan；无效值回退 localhost，避免误将服务暴露到局域网。
+case "$LISTEN_MODE" in
+    localhost|lan)
+        ;;
+    all)
+        # 兼容早期写法：all 等同于不带 ACL 的 lan 监听范围，但存在开放解析器风险，明确提示改用 lan。
+        echo "LISTEN_MODE=all 会暴露无 ACL 的开放解析器，已按 lan 处理（自动放行私有网段并拒绝其他客户端）。"
+        LISTEN_MODE="lan"
+        ;;
+    *)
+        echo "无效的 LISTEN_MODE=$LISTEN_MODE，已回退为 localhost。"
+        LISTEN_MODE="localhost"
+        ;;
+esac
+
+# RR_TTL_MIN 必须是纯数字（允许 0，表示不设 TTL 下限）。非法值回退为 SmartDNS 内置默认 600。
+case "$RR_TTL_MIN" in
+    ''|*[!0-9]*)
+        echo "无效的 RR_TTL_MIN=$RR_TTL_MIN，已回退为 600。"
+        RR_TTL_MIN=600
+        ;;
+esac
+
+# PREFLIGHT_PORT 必须是 1-65535 的端口号。非法值回退为默认 15353。
+case "$PREFLIGHT_PORT" in
+    ''|*[!0-9]*)
+        echo "无效的 PREFLIGHT_PORT=$PREFLIGHT_PORT，已回退为 15353。"
+        PREFLIGHT_PORT=15353
+        ;;
+esac
+if [ "$PREFLIGHT_PORT" -lt 1 ] || [ "$PREFLIGHT_PORT" -gt 65535 ]; then
+    echo "PREFLIGHT_PORT=$PREFLIGHT_PORT 超出范围，已回退为 15353。"
+    PREFLIGHT_PORT=15353
+fi
+
 # --- IPv6 状态检测 ---
 # IPv6 只有同时具备默认路由和全局作用域地址才算可用。
 # 使用 host network 时，这两个状态都能实时反映宿主机网络变化。
@@ -131,6 +216,20 @@ ipv6_available() {
         return 1
     fi
 
+    return 1
+}
+
+# ipv6_kernel_supported：仅判断内核是否启用 IPv6 协议栈，不要求有全局地址或默认路由。
+# 用于决定能否绑定 [::]：协议栈存在时即使没有 IPv6 出口，绑定依然成功且可双栈接收 IPv4 连接；
+# 协议栈被禁用（如 ipv6.disable=1）时绑定 [::] 会直接启动失败。
+ipv6_kernel_supported() {
+    if [ -r /proc/net/if_inet6 ]; then
+        grep -q . /proc/net/if_inet6 && return 0
+        return 1
+    fi
+    if command -v ip >/dev/null 2>&1; then
+        ip -6 addr show lo 2>/dev/null | grep -q 'inet6 ' && return 0
+    fi
     return 1
 }
 
@@ -161,6 +260,10 @@ config_signature() {
         # 地区模式和测速模式会影响保底配置，因此也纳入签名。
         printf 'SERVER_REGION=%s\n' "$SERVER_REGION"
         printf 'SPEED_MODE=%s\n' "$SPEED_MODE"
+        printf 'RR_TTL_MIN=%s\n' "$RR_TTL_MIN"
+        # 监听模式和放行网段会改变生成的 bind/ACL 指令，必须纳入签名，否则改环境变量后不会重载。
+        printf 'LISTEN_MODE=%s\n' "$LISTEN_MODE"
+        printf 'LAN_ALLOW_CIDRS=%s\n' "$LAN_ALLOW_CIDRS"
         # 单个主配置文件有变化时输出其校验和；不存在时固定记为 absent。
         printf 'smartdns.conf='
         if [ -f "$EXTERNAL_DIR/smartdns.conf" ]; then
@@ -220,6 +323,9 @@ EOF
 # 优先寻找通用的外部上游配置 upstream.conf
 # UPSTREAM_FINAL：最终拼接到主配置中的上游配置文件。
 # 外部 upstream.conf 优先级最高；否则根据 SERVER_REGION 生成保底配置。
+# IPV6_USABLE：由 generate_config 在调用前写入的全局开关（yes/no）。
+# IPv6 不可用时跳过所有 IPv6 上游：这些地址不仅无法连通，还会参与域名上游的 bootstrap 解析，
+# 拖慢首次解析速度。
 refresh_upstream_config() {
     if [ -f "$EXTERNAL_DIR/upstream.conf" ]; then
         echo "正在使用自定义上游配置：$EXTERNAL_DIR/upstream.conf"
@@ -233,8 +339,14 @@ refresh_upstream_config() {
 # bootstrap：只用于解析域名上游，不参与普通查询
 server-tcp 223.5.5.5 -bootstrap-dns
 server-tcp 223.6.6.6 -bootstrap-dns
+EOF
+            if [ "$IPV6_USABLE" = "yes" ]; then
+                cat >> "$UPSTREAM_FINAL" <<EOF
 server-tcp 2400:3200::1 -bootstrap-dns
 server-tcp 2400:3200:baba::1 -bootstrap-dns
+EOF
+            fi
+            cat >> "$UPSTREAM_FINAL" <<EOF
 
 # 默认主上游
 server-tls dns.alidns.com
@@ -246,9 +358,10 @@ server-tls dot.360.cn -fallback
 server-https https://doh.360.cn/dns-query -fallback
 server-quic dns.alidns.com -fallback
 
-# DDNS专用组：归入 ddns 组，通常排除默认主上游
-server-tls dns.alidns.com -group ddns
-server-https https://dns.alidns.com/dns-query -group ddns
+# DDNS专用组：-group 只负责把上游加入 ddns 组，不会把它移出默认组，
+# 因此必须同时指定 -exclude-default-group，否则这两个上游仍会参与所有普通查询。
+server-tls dns.alidns.com -group ddns -exclude-default-group
+server-https https://dns.alidns.com/dns-query -group ddns -exclude-default-group
 EOF
         else
             UPSTREAM_FINAL="$INTERNAL_DIR/upstream-internal.conf"
@@ -256,8 +369,14 @@ EOF
 # bootstrap：用于解析域名上游，不参与普通查询
 server-tcp 1.1.1.1 -bootstrap-dns
 server-tcp 8.8.8.8 -bootstrap-dns
+EOF
+            if [ "$IPV6_USABLE" = "yes" ]; then
+                cat >> "$UPSTREAM_FINAL" <<EOF
 server-tcp 2001:4860:4860::8888 -bootstrap-dns
 server-tcp 2001:4860:4860::8844 -bootstrap-dns
+EOF
+            fi
+            cat >> "$UPSTREAM_FINAL" <<EOF
 
 # 默认主上游
 server-tls dns.cloudflare.com
@@ -271,12 +390,13 @@ server-tls dns.quad9.net -fallback
 server-https https://1.1.1.1/dns-query -fallback
 server-https https://dns.quad9.net/dns-query -fallback
 
-# DDNS专用组：归入 ddns 组，通常排除默认主上游
-server-tls dns.cloudflare.com -group ddns
-server-https https://cloudflare-dns.com/dns-query -group ddns
+# DDNS专用组：-group 只负责把上游加入 ddns 组，不会把它移出默认组，
+# 因此必须同时指定 -exclude-default-group，否则这两个上游仍会参与所有普通查询。
+server-tls dns.cloudflare.com -group ddns -exclude-default-group
+server-https https://cloudflare-dns.com/dns-query -group ddns -exclude-default-group
 EOF
         fi
-        echo "未找到自定义 upstream.conf，已生成 $SERVER_REGION 地区的内部默认上游配置。"
+        echo "未找到自定义 upstream.conf，已生成 $SERVER_REGION 地区的内部默认上游配置（IPv6 上游：$IPV6_USABLE）。"
     fi
 }
 
@@ -361,6 +481,81 @@ merge_external_template() {
     ' "$external_conf" "$template_conf" > "$merged_conf"
 }
 
+# build_listen_block：按 LISTEN_MODE 生成监听与客户端 ACL 指令，无参数。
+# localhost：仅监听 127.0.0.1，供本机 xray 做 Private DNS，不生成任何 ACL。
+# lan：监听全部地址，并强制配合 acl-enable yes（默认拒绝）+ client-rules <cidr> -acl（放行），
+#      否则容器所在宿主机一旦有公网出口就会变成开放解析器。
+build_listen_block() {
+    if [ "$LISTEN_MODE" = "lan" ]; then
+        # 绑定和 IPv6 放行网段必须由同一个判据决定，否则会出现“绑了 0.0.0.0 却下发 ::1/128 规则”的错配。
+        # 这里用内核 IPv6 协议栈是否存在，而不是 IPV6_MODE 的策略值：
+        # IPV6_MODE=enabled 只表示“不要屏蔽 AAAA”，不代表内核有 IPv6 栈；
+        # 若据此绑定 [::] 会直接 Address family not supported 启动失败并陷入重启循环。
+        # 协议栈存在时只绑 [::]：Linux 下 IPv6 套接字默认 dual-stack，可同时接收 IPv4 连接（已实测）。
+        bind_family="ipv4"
+        if ipv6_kernel_supported; then
+            bind_family="dualstack"
+        fi
+
+        if [ "$bind_family" = "dualstack" ]; then
+            echo "bind [::]:53"
+            echo "bind-tcp [::]:53"
+        else
+            echo "bind 0.0.0.0:53"
+            echo "bind-tcp 0.0.0.0:53"
+        fi
+        echo ""
+        echo "# 客户端 ACL：acl-enable yes 为默认拒绝，未匹配下面任何 client-rules 的客户端返回 REFUSED。"
+        echo "acl-enable yes"
+
+        # 回环 + RFC1918 始终放行；仅当确实绑定了 [::] 时才追加 IPv6 放行网段。
+        builtin_cidrs="127.0.0.0/8 10.0.0.0/8 172.16.0.0/12 192.168.0.0/16"
+        if [ "$bind_family" = "dualstack" ]; then
+            builtin_cidrs="$builtin_cidrs ::1/128 fc00::/7 fe80::/10"
+        fi
+
+        # 运维自定义网段追加在内置网段之后。非法条目必须显式告警，不能静默丢弃，
+        # 否则运维会误以为网段已放行；与内置网段重复的条目跳过，保持生成结果干净可预测。
+        # set -f 关闭 glob 展开：LAN_ALLOW_CIDRS 里的 * 等字符不应被替换成当前目录文件名。
+        # 本函数在命令替换的子 shell 中执行，因此不会影响主脚本的 shell 选项。
+        set -f
+        emitted_cidrs=""
+        for cidr in $LAN_ALLOW_CIDRS $builtin_cidrs; do
+            if ! printf '%s' "$cidr" | grep -qE '^[0-9a-fA-F:.]+(/[0-9]{1,3})?$'; then
+                echo "[WARN] 忽略非法的放行网段条目：$cidr" >&2
+                continue
+            fi
+            # 去重：只输出首次出现的条目。
+            case " $emitted_cidrs " in
+                *" $cidr "*) continue ;;
+            esac
+            emitted_cidrs="$emitted_cidrs $cidr"
+            echo "client-rules $cidr -acl"
+        done
+        set +f
+        return 0
+    fi
+
+    # localhost 模式：保持仅监听 IPv4 回环。
+    # 这里不额外绑定 ::1:53——本机 IPv6 回环是否可用难以稳定判定，一旦 ::1 不可绑定会直接启动失败，
+    # 而 xray 的 Private DNS 指向 127.0.0.1，无需 IPv6 回环监听。
+    echo "bind 127.0.0.1:53"
+    echo "bind-tcp 127.0.0.1:53"
+}
+
+# warn_if_external_overrides_acl：外部主配置自带 acl-enable/client-rules 时会整体替换模板同名键，
+# 可能意外收紧放行范围，让局域网客户端被 REFUSED；这里只做提示，不改写用户配置。
+warn_if_external_overrides_acl() {
+    external_conf="$1"
+    [ -f "$external_conf" ] || return 0
+    [ "$LISTEN_MODE" = "lan" ] || return 0
+
+    if grep -qE '^[[:space:]]*(acl-enable|client-rules)([[:space:]]|$)' "$external_conf"; then
+        echo "[WARN] LISTEN_MODE=lan 且外部 smartdns.conf 自带 acl-enable/client-rules：" >&2
+        echo "[WARN] 同名键会整体替换本脚本生成的放行网段，请确认局域网客户端仍在放行范围内。" >&2
+    fi
+}
+
 # SPEED_MODE：保底模板使用的测速模式。
 # 开启 NET_RAW 后默认使用 TCP-SYN 443、TCP-SYN 80，再回退 Ping；
 # 未授予 RAW socket 权限时，官方源码会自动回退为普通 TCP。
@@ -376,26 +571,40 @@ generate_config() {
     # BASE_CONF 保存合并后的主配置副本。
     # NEXT_CONF 是包含动态模块和 force-AAAA-SOA 指令的完整临时配置。
     local_status="$1"
+    # IPV6_USABLE 供 refresh_upstream_config 决定是否生成 IPv6 上游。
+    IPV6_USABLE="$local_status"
     # 每次生成前刷新外部模块，不能只依赖启动时保存的路径。
     refresh_external_modules
     BASE_CONF="$INTERNAL_DIR/.smartdns-base.conf.$$"
     MERGED_CONF="$INTERNAL_DIR/.smartdns-merged.conf.$$"
     NEXT_CONF="$INTERNAL_DIR/.smartdns.conf.$$"
+    # 清理历史残留的临时文件（例如上一次进程被强杀时留下的），避免长期运行后累积。
+    # 这里只匹配本脚本的命名格式，不会碰到 smartdns.conf 等正式文件。
+    rm -f "$INTERNAL_DIR"/.smartdns-base.conf.* \
+        "$INTERNAL_DIR"/.smartdns-merged.conf.* \
+        "$INTERNAL_DIR"/.smartdns.conf.* \
+        "$INTERNAL_DIR"/.preflight.conf.* \
+        "$INTERNAL_DIR"/.preflight.log.* 2>/dev/null
 
     echo "正在生成内部保底模板：$INTERNAL_TEMPLATE"
+    # 监听与 ACL 指令随 LISTEN_MODE、IPv6 状态变化，因此单独生成后拼接，不能写死在模板里。
+    LISTEN_BLOCK="$(build_listen_block)"
+    warn_if_external_overrides_acl "$EXTERNAL_DIR/smartdns.conf"
     # 始终生成内部保底模板；它用于提供外部主配置未覆盖的默认键值。
     cat > "$INTERNAL_TEMPLATE" <<EOF
-# UDP
-bind 127.0.0.1:53
-# TCP
-bind-tcp 127.0.0.1:53
+# 监听地址（LISTEN_MODE=$LISTEN_MODE）
+$LISTEN_BLOCK
 
 # 日志级别 fatal,error,warn,notice,info,debug 默认error
 log-level warn
+# 日志写入持久化目录（宿主机 /var/cache/smartdns/logs），容器重建后仍可查看历史错误
+log-file $LOG_FILE_PATH
+# 单个日志文件大小上限（支持 k/m/g 后缀，SmartDNS 默认 128k）
+log-size 128k
 
-# 缓存条目数上限（0 为禁用，-1 为自动）
+# 缓存条目数上限（0 为禁用，-1 为自动按内存推导）
 cache-size 65536
-# 允许返回给客户的最大IP数量
+# 允许返回给客户的最大IP数量（SmartDNS 内置默认同为 8，此处显式固定，避免上游默认值变化影响结果）
 max-reply-ip-num 8
 
 # 开启域名预取
@@ -415,8 +624,9 @@ serve-expired-prefetch-time 300
 dualstack-ip-selection yes
 dualstack-ip-selection-threshold 30
 
-# 允许的最小 TTL 值
-# rr-ttl-min 60
+# 允许的最小 TTL 值：SmartDNS 默认 600，会把上游较短的 TTL 抬高（实测上游 280 → 返回 600）。
+# 通过 RR_TTL_MIN 环境变量调整；设为 0 表示不设下限，尽量保留上游真实 TTL。
+rr-ttl-min $RR_TTL_MIN
 # 记录 TTL 的最大值（秒）
 # rr-ttl-max 3600
 # 返回给客户端的 TTL 最大值（秒），客户端最迟 10 分钟后重新查询
@@ -424,8 +634,8 @@ dualstack-ip-selection-threshold 30
 
 # 缓存持久化
 cache-persist yes
-# 缓存持久化文件路径
-cache-file /var/cache/smartdns.cache
+# 缓存持久化文件路径（位于挂载卷内，容器重建后热启动可直接命中）
+cache-file $CACHE_FILE_PATH
 # 运行期间每隔一小时保存一次（防止意外断电丢失）
 cache-checkpoint-time 3600
 
@@ -436,8 +646,8 @@ EOF
     if [ -f "$EXTERNAL_DIR/smartdns.conf" ]; then
         echo "正在将外部主配置覆盖并合并到内部保底模板：$EXTERNAL_DIR/smartdns.conf"
         merge_external_template "$EXTERNAL_DIR/smartdns.conf" "$INTERNAL_TEMPLATE" "$MERGED_CONF"
-        cp "$MERGED_CONF" "$BASE_CONF"
-        rm -f "$MERGED_CONF"
+        # 同目录内 mv 是原子改名，比 cp + rm 少一次完整写入。
+        mv -f "$MERGED_CONF" "$BASE_CONF"
     else
         echo "未找到外部 smartdns.conf，正在使用内部保底模板生成最终配置。"
         cp "$INTERNAL_TEMPLATE" "$BASE_CONF"
@@ -483,10 +693,144 @@ EOF
     rm -f "$BASE_CONF"
 }
 
+# validate_acl_safety：检查最终配置里 ACL 是否会挡掉本机回环。
+# 背景：acl-enable yes 是默认拒绝语义，只要配置里出现了 acl-enable yes，
+# 就必须存在覆盖 127.0.0.0/8 的 client-rules 放行条目，否则本机 xray 的 Private DNS 会全部 REFUSED。
+# 外部 smartdns.conf 的 client-rules 会整体替换模板生成的放行网段（同名键替换机制），
+# 很容易在改端口/网段时误删回环放行，而这份配置本身完全合法，预检和 SmartDNS 都不会报错，
+# 因此必须在这里静态校验。返回 1 表示应放弃本次重载。
+# 会一并扫描 conf-file 引用的文件（上游、DDNS、conf.d），因为 acl-enable/client-rules
+# 同样可以写在那些文件里生效，只看主配置会漏判。
+validate_acl_safety() {
+    conf="$1"
+    scan_list="$INTERNAL_DIR/.acl-scan.$$"
+    next_list="$scan_list.next"
+
+    printf '%s\n' "$conf" > "$scan_list"
+    # 逐轮展开 conf-file 引用（限两级），用文件承载列表，避免路径分词和 glob 展开问题。
+    level=0
+    while [ "$level" -lt 2 ]; do
+        : > "$next_list"
+        while IFS= read -r f; do
+            [ -f "$f" ] || continue
+            grep -E '^[[:space:]]*conf-file[[:space:]]+/' "$f" 2>/dev/null |
+                awk '{print $2}' >> "$next_list"
+        done < "$scan_list"
+        if [ ! -s "$next_list" ]; then
+            break
+        fi
+        cat "$next_list" >> "$scan_list"
+        level=$((level + 1))
+    done
+
+    # busybox ash 不支持进程替换，用临时文件承载匹配结果。
+    acl_on="$scan_list.acl"
+    acl_allow="$scan_list.allow"
+    : > "$acl_on"
+    : > "$acl_allow"
+    while IFS= read -r f; do
+        [ -f "$f" ] || continue
+        grep -E '^[[:space:]]*acl-enable[[:space:]]+yes([[:space:]]|$)' "$f" >> "$acl_on" 2>/dev/null
+        # 放行条目必须带 -acl：不带 -acl 的 client-rules 只设置行为标志，不会放行客户端。
+        # 视为覆盖回环的写法：任何 127.* 前缀（127.0.0.0/8、127.0.0.1/32 等）或 0.0.0.0/0 全网放行。
+        grep -E '^[[:space:]]*client-rules[[:space:]]+(127\.|0\.0\.0\.0/0)' "$f" 2>/dev/null |
+            grep -- '-acl' >> "$acl_allow" 2>/dev/null
+    done < "$scan_list"
+
+    # 没有任何文件启用 acl-enable yes 时不存在默认拒绝；启用且存在回环放行条目时通过。
+    if [ ! -s "$acl_on" ] || [ -s "$acl_allow" ]; then
+        rm -f "$scan_list" "$next_list" "$acl_on" "$acl_allow"
+        return 0
+    fi
+
+    rm -f "$scan_list" "$next_list" "$acl_on" "$acl_allow"
+    echo "[ERROR] 配置启用了 acl-enable yes，但没有任何带 -acl 的 client-rules 放行回环地址。" >&2
+    echo "[ERROR] 本机回环查询会被 REFUSED，xray 的 Private DNS 将失效。" >&2
+    echo "[ERROR] 请在外部配置中加入 client-rules 127.0.0.0/8 -acl，或改用 LISTEN_MODE=localhost。" >&2
+    return 1
+}
+
+# preflight_check：重载前用临时端口试加载候选配置，捕获 SmartDNS 不会退出的静默错误。
+# 背景：拼错的指令只打印一行 "unsupported config at ..."，进程照常运行；非法取值（如 cache-size abc）
+# 更是完全无输出、直接沿用默认值。仅靠“进程是否退出”判断配置是否有效会漏掉这两类问题。
+# 返回码：0 = 通过；1 = 发现致命或无效配置；2 = 因端口占用/命令缺失而跳过（视为通过，不阻塞启动）。
+# 注意：预检副本会剔除全部监听类 bind 行并注入 PREFLIGHT_PORT，同时改写 cache-file 指向临时文件，
+# 避免与运行中的实例抢端口、抢缓存文件（cache-size 为 0 时 SmartDNS 会 unlink 缓存文件）。
+# 覆盖范围：预检负责非致命问题（拼错指令、非法取值），这两类问题 SmartDNS 不会退出、回滚机制捕获不到；
+# 监听地址写错（bind ip address invalid）属于致命错误，剔除 bind 行后预检无法发现，
+# 但发送 SIGHUP 后子进程会立即退出并失败，仍由 rollback_config 兜底，两类问题合起来覆盖完整。
+# 只剔除 bind/bind-tcp/bind-tls/bind-https/bind-http，保留 bind-cert-* 等证书指令，避免误删配置。
+preflight_check() {
+    candidate_conf="$1"
+
+    # ACL 静态校验必须先于端口检查：它不依赖外部命令，且能发现“配置合法但会拒掉本机”的致命组合。
+    validate_acl_safety "$candidate_conf" || return 1
+
+    if ! command -v nc >/dev/null 2>&1; then
+        echo "预检跳过：镜像内没有 nc，无法确认 $PREFLIGHT_PORT 端口空闲。" >&2
+        return 2
+    fi
+
+    # 端口已被占用时无法区分是“配置冲突”还是“上一次预检残留”，直接跳过，避免误判成配置错误。
+    if nc -z -w1 127.0.0.1 "$PREFLIGHT_PORT" 2>/dev/null; then
+        echo "预检跳过：端口 $PREFLIGHT_PORT 已被占用，改用运行结果判断配置有效性。" >&2
+        return 2
+    fi
+
+    preflight_conf="$INTERNAL_DIR/.preflight.conf.$$"
+    preflight_log="$INTERNAL_DIR/.preflight.log.$$"
+
+    # 只剔除监听类指令（bind/bind-tcp/bind-tls/bind-https/bind-http），保留 bind-cert-* 等证书配置，
+    # 这样证书路径错误也能在预检阶段暴露；再追加一次性端口和隔离的缓存、日志路径。
+    grep -vE '^[[:space:]]*bind(-(tcp|tls|https?))?[[:space:]]' "$candidate_conf" > "$preflight_conf"
+    {
+        echo "bind 127.0.0.1:$PREFLIGHT_PORT"
+        echo "cache-file $preflight_conf.cache"
+        echo "log-file $preflight_log.file"
+    } >> "$preflight_conf"
+
+    # 预检日志必须落盘可查，追加在末尾以覆盖外部配置的 log-file（同名标量键后者生效，已实测）。
+    # 直接前台运行会一直阻塞（SmartDNS 正常时不退出），因此后台启动后定时终止。
+    # 不加 -x：实测 unsupported config 等错误走早期 printf，不受 log-level 和 -x 影响，
+    # 去掉 -x 可减少 INFO/DEBUG 噪声，让预检输出更易读。
+    "$SMARTDNS_BIN" -f -p - -c "$preflight_conf" > "$preflight_log" 2>&1 &
+    preflight_pid=$!
+    # busybox sh 没有内建 sleep 的异步取消能力，这里用短 sleep 后主动 TERM。
+    sleep 3
+    if ! kill -0 "$preflight_pid" 2>/dev/null; then
+        # 3 秒内已自行退出：说明配置存在致命错误。
+        preflight_rc=1
+    else
+        kill -TERM "$preflight_pid" 2>/dev/null
+        wait "$preflight_pid" 2>/dev/null
+        preflight_rc=0
+    fi
+
+    # 关键判据：unsupported config 由 SmartDNS 早期 printf 直接输出，不受 log-level 影响，
+    # 实测 log-level error 时仍然可见，因此可以作为可靠的无效指令信号。
+    if grep -qiE 'unsupported config|process config failed|load config failed|bind ip address invalid' "$preflight_log" 2>/dev/null; then
+        preflight_rc=1
+    fi
+
+    echo "----- 预检输出（$PREFLIGHT_PORT）-----" >&2
+    cat "$preflight_log" >&2 2>/dev/null
+    echo "--------------------------------------" >&2
+    rm -f "$preflight_conf" "$preflight_conf.cache" "$preflight_log" "$preflight_log.file"
+
+    if [ "$preflight_rc" -ne 0 ]; then
+        echo "[ERROR] 配置预检未通过，SmartDNS 可能忽略部分指令或拒绝加载。" >&2
+        return 1
+    fi
+    return 0
+}
+
 # commit_config：新配置在一个监控周期后仍保持运行，视为已确认，保存为回滚基线并清除失败标记。
+# 若上一次预检发现了无效指令，则保留失败标记（容器维持 unhealthy），直到某次预检通过的重载出现。
 commit_config() {
     cp "$FINAL_CONF" "$LAST_GOOD_CONF.tmp" && mv -f "$LAST_GOOD_CONF.tmp" "$LAST_GOOD_CONF"
-    rm -f "$RELOAD_FAILED_FLAG"
+    if [ "$PREFLIGHT_FAILED" = "no" ]; then
+        rm -f "$RELOAD_FAILED_FLAG"
+    fi
 }
 
 # rollback_config：新配置导致 SmartDNS 退出时，恢复上一份已确认的配置并重新启动。
@@ -499,7 +843,7 @@ rollback_config() {
     echo "[ERROR] SmartDNS 加载新配置失败，正在回滚到上一份可用配置：$LAST_GOOD_CONF" >&2
     cp "$LAST_GOOD_CONF" "$FINAL_CONF.rollback" && mv -f "$FINAL_CONF.rollback" "$FINAL_CONF" || return 1
     touch "$RELOAD_FAILED_FLAG"
-    /usr/sbin/smartdns -R -f -x -c "$FINAL_CONF" &
+    "$SMARTDNS_BIN" -R -f -x -c "$FINAL_CONF" &
     SMARTDNS_PID=$!
     echo "[ERROR] 已使用上一份可用配置重新启动 SmartDNS（PID $SMARTDNS_PID），修复外部配置后保存即可自动重载。" >&2
     return 0
@@ -542,15 +886,27 @@ print_final_config() {
 
 print_final_config
 
+# 首次启动前同样预检：非致命问题（拼错指令）不阻塞启动，只记录错误并置 unhealthy 标记；
+# 致命问题交给 SmartDNS 自身的退出码处理，容器重启策略会持续重试并在日志中暴露原因。
+PREFLIGHT_FAILED="no"
+preflight_check "$FINAL_CONF"
+if [ "$?" -eq 1 ]; then
+    echo "[ERROR] 首次启动的配置预检未通过，容器将保持 unhealthy，请检查上方预检输出。" >&2
+    PREFLIGHT_FAILED="yes"
+    touch "$RELOAD_FAILED_FLAG"
+fi
+
 # --- 5. 启动并持续监控 IPv6 状态 ---
 # -R：SmartDNS 子进程崩溃或收到重载信号时，由官方监控进程重新拉起。
 # 入口脚本保留在容器中运行，以便持续监测网络和外部配置变化。
 echo "SmartDNS 正在启动，地区模式=$SERVER_REGION..."
-/usr/sbin/smartdns -R -f -x -c "$FINAL_CONF" &
+"$SMARTDNS_BIN" -R -f -x -c "$FINAL_CONF" &
 SMARTDNS_PID=$!
 # 启动后的配置尚未确认，下一监控周期确认存活后才保存为回滚基线；若启动即失败则回滚。
 RELOAD_PENDING="yes"
-rm -f "$RELOAD_FAILED_FLAG"
+if [ "$PREFLIGHT_FAILED" = "no" ]; then
+    rm -f "$RELOAD_FAILED_FLAG"
+fi
 
 # shellcheck disable=SC2329
 # 收到 TERM/INT 时先解除自身 trap，避免重复触发；再向 SmartDNS 发送 TERM。
@@ -619,7 +975,22 @@ while true; do
         generate_config "$IPV6_STATE"
         print_final_config
 
-        if kill -HUP "$SMARTDNS_PID" 2>/dev/null; then
+        # 重载前预检：发现致命或无效指令时保持原配置运行，仅标记 unhealthy，
+        # 避免把已知有问题的配置推给正在服务的实例。
+        PREFLIGHT_FAILED="no"
+        preflight_check "$FINAL_CONF"
+        if [ "$?" -eq 1 ]; then
+            PREFLIGHT_FAILED="yes"
+            touch "$RELOAD_FAILED_FLAG"
+            # generate_config 已原子替换 FINAL_CONF，若不还原，容器下次重启会直接加载这份坏配置。
+            if [ -f "$LAST_GOOD_CONF" ]; then
+                cp "$LAST_GOOD_CONF" "$FINAL_CONF.restore" && mv -f "$FINAL_CONF.restore" "$FINAL_CONF"
+                rm -f "$FINAL_CONF.restore"
+                echo "[ERROR] 新配置预检未通过，已放弃本次重载并还原 $FINAL_CONF 为上一份可用配置。" >&2
+            else
+                echo "[ERROR] 新配置预检未通过，已放弃本次重载（暂无可还原的基线配置）。" >&2
+            fi
+        elif kill -HUP "$SMARTDNS_PID" 2>/dev/null; then
             RELOAD_PENDING="yes"
             echo "已向 SmartDNS（PID $SMARTDNS_PID）发送 SIGHUP 重载信号，将在下一周期确认。"
         else
