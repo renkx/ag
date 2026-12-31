@@ -50,6 +50,20 @@ services:
     command: -config /etc/xray/config.json
     environment:
       - TZ=Asia/Shanghai
+    healthcheck:
+      # 镜像基于 gcr.io/distroless/static:nonroot，没有 shell 也没有 nc，
+      # 因此只能用 exec 形式直接调用镜像内的主程序二进制（CMD-SHELL 会因缺少 /bin/sh 恒为 unhealthy）。
+      # -test 只加载并构建配置就退出（成功 exit 0、失败 exit 23），不会启动服务、不绑定端口，
+      # 与主进程无冲突；它校验的正是「新版二进制能否吃下现有配置」。
+      # 用主程序自身探活而非连端口，还避免了把入口端口硬编码进 Compose（配置在 conf/default 里可自由改）。
+      # 显式写 run 子命令：主进程用的 `-config xxx` 依赖程序的 v4 兼容模式，官方标注将在 v5 移除。
+      test: ["CMD", "/usr/local/bin/xray", "run", "-config", "/etc/xray/config.json", "-test"]
+      interval: 60s
+      # -test 要解析配置并加载 geodata，留出比常规探活更长的超时
+      timeout: 15s
+      # 首次启动需拉取握手、加载 geodata，放宽启动窗口避免误报
+      start_period: 30s
+      retries: 3
     network_mode: "host"
 
   sd:
@@ -117,6 +131,10 @@ services:
       WATCHTOWER_SCHEDULE: "0 17 * * * *"
       # 更新后删除旧镜像，避免磁盘占用增长
       WATCHTOWER_CLEANUP: "true"
+      # 更新冷却：镜像 build 时间不满 24h 就不装，给上游留出撤版补发的窗口
+      # （上游偶有发版后因故撤版、次日重发的情况）。
+      # 代价：安全补丁也会被推迟最多 24h。作用于 wt 监控的所有容器。
+      WATCHTOWER_COOLDOWN_DELAY: "24h"
     volumes:
       # 需要访问 Docker API 才能管理其他容器（等同于 root 权限，注意保护）
       - /var/run/docker.sock:/var/run/docker.sock
