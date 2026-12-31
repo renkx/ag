@@ -127,14 +127,14 @@ services:
     hostname: wt
     environment:
       TZ: "Asia/Shanghai"
-      # 6 段 cron（秒 分 时 日 月 周），每小时的第 17 分检查一次，避开整点（GHCR 限流高峰）
-      WATCHTOWER_SCHEDULE: "0 17 * * * *"
+      # 6 段 cron（秒 分 时 日 月 周），每 5 分钟检查一次。
+      # 用 2-59/5 而非 */5：得到 :02 :07 … :57，避开整点（GHCR 限流高峰），且跨小时间隔仍严格 5 分钟。
+      # 注意：检查很便宜（每轮仅一次 manifest GET，约 1 秒，且源码 skipIfStillRunning 防重叠），
+      # 但 5 分钟粒度意味着「上游一有新版就很快重启」，含 wt 监控的有状态容器（如 mongo）。
+      # 实际更新时机仍受 sync 工作流每天 06:00 同步的限制，ag 不会因此更快。
+      WATCHTOWER_SCHEDULE: "0 2-59/5 * * * *"
       # 更新后删除旧镜像，避免磁盘占用增长
       WATCHTOWER_CLEANUP: "true"
-      # 更新冷却：镜像 build 时间不满 24h 就不装，给上游留出撤版补发的窗口
-      # （上游偶有发版后因故撤版、次日重发的情况）。
-      # 代价：安全补丁也会被推迟最多 24h。作用于 wt 监控的所有容器。
-      WATCHTOWER_COOLDOWN_DELAY: "24h"
     volumes:
       # 需要访问 Docker API 才能管理其他容器（等同于 root 权限，注意保护）
       - /var/run/docker.sock:/var/run/docker.sock
