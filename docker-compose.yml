@@ -41,7 +41,7 @@ services:
 
   ag:
     <<: *common
-    image: ${IMAGE_PREFIX_DOMAIN}renkx/xray:latest
+    image: ${IMAGE_PREFIX_DOMAIN}renkx/xray:26.12.31
     container_name: ag
     hostname: ag
     volumes:
